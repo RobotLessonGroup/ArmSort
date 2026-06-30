@@ -2,7 +2,7 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 
-# 从您的 arm_sdk 包中导入 MQTT 客户端类和重构后的动作类
+# 从您的 arm_sdk 包中导入 MQTT 客户端类和动作类
 from arm_sdk.hqyj_mqtt import MQTTClient
 from arm_sdk.action_pack import ArmActionPack
 
@@ -12,7 +12,7 @@ class ArmControlNode(Node):
         self.get_logger().info('机械臂订阅控制节点启动中...')
 
         # ===================================================
-        # 1. 插入您提供的初始化与订阅开头代码
+        # 1. 订阅控制话题
         # ===================================================
         self.subscription = self.create_subscription(
             String,
@@ -26,14 +26,13 @@ class ArmControlNode(Node):
         # ===================================================
         
         # 建立物理连接（假设您的 SDK 在实例化后需要显式连接，或者它在构造函数中已自动连接）
-        # 如果您的 SDK 包含了连接方法，建议在此处调用：
         if hasattr(self.mqtt_client, 'connect'):
             self.mqtt_client.connect()
 
-        # 2. 将此客户端实例注入到类变量中，以便后续通过类方法直接使用
-        ArmActionPack.initialize(self.mqtt_client)
+        # 【修改点一】：删除了之前版本的 ArmActionPack.initialize(self.mqtt_client)
+        # 因为我们改用直接传参的无状态调用
 
-        # 3. 初始化控制指令到类方法的映射字典
+        # 2. 初始化控制指令到类方法的映射字典
         self.command_map = {
             "init": ArmActionPack.restore_initial_state,
             "bow": ArmActionPack.bow,
@@ -60,8 +59,8 @@ class ArmControlNode(Node):
         if action:
             try:
                 self.get_logger().info(f'正在执行运动动作: {action.__name__}')
-                # 直接通过类名调用执行运动指令
-                action()
+                # 【修改点二】：直接调用并将 self.mqtt_client 实例作为参数传递过去
+                action(self.mqtt_client)
             except Exception as e:
                 self.get_logger().error(f'执行机械臂动作发生异常: {e}')
         else:
