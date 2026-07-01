@@ -32,6 +32,8 @@ setup(
             
             # 3. 第三个代码：状态回传节点
             'status_node = arm_driver.status_node:main',
+
+            'register_node = arm_driver.register_node:main',
         ],
     },
 )

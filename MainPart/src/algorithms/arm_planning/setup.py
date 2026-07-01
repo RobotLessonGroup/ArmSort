@@ -32,6 +32,12 @@ setup(
             
             # 3. 注册上层视频显示接收端（OpenCV 视频窗口显示）
             'planning_video_node = arm_planning.planning_video_node:main',
+
+            # 4. 注册上层心跳维持接收端（Ping-Pong 心跳维持）
+            'planning_register_node = arm_planning.planning_register_node:main',
+
+            # 5. 注册上层心跳维持发送端（Ping-Pong 心跳维持）
+            'planning_ping_node = arm_planning.planning_ping_node:main',
         ],
     },
 )

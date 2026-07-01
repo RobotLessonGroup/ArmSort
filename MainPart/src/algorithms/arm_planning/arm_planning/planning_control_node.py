@@ -4,9 +4,9 @@ from std_msgs.msg import String
 from rclpy.action import ActionClient  # 导入 Action 客户端库
 import sys
 import threading
+import json  # 导入 JSON 解析库
 
 # 导入编译好的整型 Action 接口
-# 注意：如果你的接口功能包不叫 arm_interfaces，请修改为对应的名字
 from arm_interfaces.action import ArmCommand 
 
 # 定义字符串指令到整型指令码的映射关系
@@ -28,9 +28,8 @@ class PlanningControlNode(Node):
     def __init__(self):
         super().__init__('planning_control_node')
         
-        # 1. 创建 Action 客户端，替换原先的 String 话题发布者
-        # 'execute_arm_motion' 是机械臂 Action 服务端监听的服务名称
-        self._action_client = ActionClient(self, ArmCommand, 'execute_arm_motion')
+        # 1. 初始化动态 Action 客户端字典，键为机器人名称，值为对应的 ActionClient 实例
+        self.action_clients = {}
 
         # 2. 声明参数 use_keyboard，默认值为 True（即手动键盘控制模式）
         self.declare_parameter('use_keyboard', True)
@@ -45,7 +44,7 @@ class PlanningControlNode(Node):
             self.input_thread.start()
         else:
             self.get_logger().info('检测到由 arm_bringup 启动：切换为【接收/转发模式】。')
-            # 订阅来自 arm_bringup 中专有控制代码发布的话题（仍使用 String 接收）
+            # 订阅来自 /upper_control_cmd 的 JSON 格式字符串指令
             self.auto_sub = self.create_subscription(
                 String,
                 '/upper_control_cmd', 
@@ -53,107 +52,149 @@ class PlanningControlNode(Node):
                 10
             )
 
+    def get_action_client(self, robot_name):
+        """
+        根据机器人名称动态获取或创建对应的 ActionClient
+        """
+        if robot_name not in self.action_clients:
+            # 拼接得到该机器人特有的 Action 命名空间话题，例如 /Arm_A/execute_arm_motion
+            action_topic = f'/{robot_name}/execute_arm_motion'
+            self.get_logger().info(f'正在创建并注册指向 [{robot_name}] 的动作客户端，话题为: {action_topic}')
+            self.action_clients[robot_name] = ActionClient(self, ArmCommand, action_topic)
+        return self.action_clients[robot_name]
+
     def user_input_loop(self):
         """
-        手动键盘模式：等待用户在终端输入
+        手动键盘模式：支持指定具体的机器人名称
         """
-        print("\n================== 机械臂控制指令终端 ==================")
-        print("指令说明:")
+        print("\n================== 机械臂多机控制指令终端 ==================")
+        print("指令格式说明:")
+        print("  - 格式一: [指令] (默认发送给 default_arm，如: bow)")
+        print("  - 格式二: [机器人名称] [指令] (发送给指定机器人，如: Arm_A bow)")
+        print("\n动作指令代号:")
         print("  - 'init'  : 恢复初始状态")
         print("  - 'bow'   : 执行鞠躬动作")
         print("  - '0'     : 预备状态并松开爪子")
-        print("  - '1'~'4' : 抓起位置 1 ~ 4 的物体")
-        print("  - '5'~'8' : 放置在位置 5 ~ 8")
+        print("  - '1'~'4' : 抓取位置 1 ~ 4")
+        print("  - '5'~'8' : 放置位置 5 ~ 8")
         print("  - 'exit'  : 退出程序")
-        print("======================================================")
+        print("==========================================================")
 
         while rclpy.ok():
             try:
-                user_cmd = input("\n请输入控制指令 >> ").strip()
-                if user_cmd == 'exit':
+                user_input = input("\n请输入控制指令 >> ").strip()
+                if user_input == 'exit':
                     print("正在关闭上层控制端...")
                     rclpy.shutdown()
                     sys.exit(0)
                 
-                if user_cmd:
-                    # 转换指令并发送
-                    self.process_and_send_cmd(user_cmd)
+                if user_input:
+                    # 分割用户输入，支持指定机器人
+                    parts = user_input.split()
+                    if len(parts) >= 2:
+                        robot_name = parts[0]
+                        user_cmd = parts[1]
+                    else:
+                        robot_name = "default_arm"
+                        user_cmd = parts[0]
+                    
+                    self.process_and_send_cmd(robot_name, user_cmd)
             except (KeyboardInterrupt, SystemExit):
                 break
 
     def upper_control_callback(self, msg):
         """
-        接收来自 arm_bringup 的 String 指令，转换后作为 Action 发送
+        接收并解析来自自动决策控制端的 JSON 指令字符串
         """
-        cmd_string = msg.data.strip()
-        self.get_logger().info(f'【接收模式】收到来自 arm_bringup 专有控制代码的指令字符串: "{cmd_string}"')
+        cmd_string_raw = msg.data.strip()
+        self.get_logger().info(f'【接收模式】收到原始指令数据: "{cmd_string_raw}"')
         
-        # 转换指令并发送
-        self.process_and_send_cmd(cmd_string)
+        try:
+            # 解析 JSON 报文
+            data = json.loads(cmd_string_raw)
+            robot_name = data.get("name", "default_arm")
+            serial_no = data.get("serial_no", "unknown_sn")
+            cmd_type = data.get("type", "")
+            content = str(data.get("content", "")).strip()
 
-    def process_and_send_cmd(self, cmd_string):
+            if cmd_type == "action":
+                self.get_logger().info(f'解析成功 -> 目标机型: {robot_name} (SN: {serial_no}), 指令内容: {content}')
+                self.process_and_send_cmd(robot_name, content)
+            else:
+                self.get_logger().warn(f'收到非动作类型的指令类型: "{cmd_type}"，已忽略。')
+                
+        except json.JSONDecodeError:
+            # 兼容处理非标准 JSON 格式的普通文本指令，默认路由至 default_arm
+            self.get_logger().warn('指令非标准 JSON 格式，将作为普通字符串默认发送至 default_arm')
+            self.process_and_send_cmd("default_arm", cmd_string_raw)
+
+    def process_and_send_cmd(self, robot_name, cmd_string):
         """
-        验证输入的指令字符串并将其转换为对应的整型发送
+        验证指令是否合法，并发送给对应机器人的 ActionClient
         """
         if cmd_string in CMD_MAPPING:
             cmd_id = CMD_MAPPING[cmd_string]
-            self.send_action_goal(cmd_id)
+            self.send_action_goal(robot_name, cmd_id)
         else:
-            self.get_logger().warn(f'收到无效的控制指令: "{cmd_string}"，已忽略。')
+            self.get_logger().warn(f'针对 [{robot_name}] 收到无效的控制指令: "{cmd_string}"，已忽略。')
 
-    def send_action_goal(self, cmd_id):
+    def send_action_goal(self, robot_name, cmd_id):
         """
-        通过 ActionClient 异步发送整型 Goal
+        通过对应的 Action 客户端异步发送 Goal，绑定机器人名称至回调中
         """
-        self.get_logger().info('正在等待 Action 服务端上线...')
-        if not self._action_client.wait_for_server(timeout_sec=2.0):
-            self.get_logger().error('Action 服务端未上线，指令发送失败！')
+        client = self.get_action_client(robot_name)
+        
+        self.get_logger().info(f'[{robot_name}] 正在等待 Action 服务端上线...')
+        if not client.wait_for_server(timeout_sec=2.0):
+            self.get_logger().error(f'[{robot_name}] Action 服务端未上线，动作发送失败！')
             return
 
-        # 填充整型类型的 Action 目标
+        # 填充 Action 目标
         goal_msg = ArmCommand.Goal()
         goal_msg.command = cmd_id
 
-        self.get_logger().info(f'已向服务端发送整型指令目标: {cmd_id}')
+        self.get_logger().info(f'[{robot_name}] 已发送整型指令目标: {cmd_id}')
         
-        # 异步发送 Goal，并注册执行过程中的反馈回调函数（feedback_callback）
-        self._send_goal_future = self._action_client.send_goal_async(
+        # 异步发送 Goal，通过 lambda 表达式将特定的 robot_name 绑定到反馈和响应回调中
+        self._send_goal_future = client.send_goal_async(
             goal_msg,
-            feedback_callback=self.feedback_callback
+            feedback_callback=lambda feedback_msg: self.feedback_callback(feedback_msg, robot_name)
         )
-        # 注册“目标是否被接受”的响应回调
-        self._send_goal_future.add_done_callback(self.goal_response_callback)
+        self._send_goal_future.add_done_callback(
+            lambda future: self.goal_response_callback(future, robot_name)
+        )
 
-    def goal_response_callback(self, future):
+    def goal_response_callback(self, future, robot_name):
         """
-        当服务端响应“是否接受该动作目标”时的回调函数
+        服务端响应目标接收情况的回调（区分机器人名称）
         """
         goal_handle = future.result()
         if not goal_handle.accepted:
-            self.get_logger().warn('任务目标被机械臂服务端拒绝！')
+            self.get_logger().warn(f'[{robot_name}] 任务目标被机械臂服务端拒绝！')
             return
 
-        self.get_logger().info('任务目标已被接受，正在执行中...')
-        # 目标被接受后，继续异步等待最终结果
+        self.get_logger().info(f'[{robot_name}] 任务目标已被接受，正在执行中...')
         self._get_result_future = goal_handle.get_result_async()
-        self._get_result_future.add_done_callback(self.get_result_callback)
+        self._get_result_future.add_done_callback(
+            lambda future: self.get_result_callback(future, robot_name)
+        )
 
-    def feedback_callback(self, feedback_msg):
+    def feedback_callback(self, feedback_msg, robot_name):
         """
-        接收进度反馈（反馈数据结构已修改为 int32 status）
+        接收执行进度反馈（区分机器人名称）
         """
         feedback = feedback_msg.feedback
-        self.get_logger().info(f'【执行进度反馈】: 当前状态码 {feedback.status}')
+        self.get_logger().info(f'[{robot_name} 执行反馈]: 当前状态码 {feedback.status}')
 
-    def get_result_callback(self, future):
+    def get_result_callback(self, future, robot_name):
         """
-        接收最终执行结果（结果数据结构已修改为 bool success 和 int32 error_code）
+        接收最终执行结果的回调（区分机器人名称）
         """
         result = future.result().result
         if result.success:
-            self.get_logger().info(f'【执行成功】! 错误码: {result.error_code}')
+            self.get_logger().info(f'[{robot_name} 执行成功]! 错误码: {result.error_code}')
         else:
-            self.get_logger().error(f'【执行失败】! 错误码: {result.error_code}')
+            self.get_logger().error(f'[{robot_name} 执行失败]! 错误码: {result.error_code}')
 
 
 def main(args=None):
