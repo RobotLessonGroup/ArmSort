@@ -2,32 +2,17 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
-import sys
-import threading
+from rclpy.qos import QoSProfile, DurabilityPolicy
+from std_srvs.srv import Trigger
+import json
 
 class PlanningMonitorNode(Node):
-    def __init__(self, arm_id):
+    def __init__(self):
         super().__init__('planning_monitor_node')
-        self.arm_id = arm_id
-        
-        # 控制前台打印的开关变量
-        self.start_printing_joint = False
-        self.start_printing_status = False
-        
-        # 订阅并行话题
-        self.joint_sub = self.create_subscription(
-            JointState,
-            f'/{self.arm_id}/joint_states',
-            self.joint_callback,
-            10
-        )
+        self.get_logger().info('多机全局状态监控聚合中心启动中...')
 
-        self.status_sub = self.create_subscription(
-            String,
-            f'/{self.arm_id}/arm_status',
-            self.status_callback,
-            10
-        )
+        self.subs = {}
+        self.arm_statuses = {}
 
         self.status_translation = {
             "ONLINE": "🟢 上线 [ONLINE]",
@@ -36,98 +21,166 @@ class PlanningMonitorNode(Node):
             "RECOVERY": "🔵 故障恢复 [RECOVERY]"
         }
 
-    def joint_callback(self, msg):
-        """
-        处理关节状态：解析 joint_states 中传输的 on_connect 连接标志
-        """
-        try:
-            # 提取传输的标志位 (1.0 代表 rc=0, 0.0 代表连接失败)
-            conn_flag = msg.position[0] if len(msg.position) > 0 else 0.0
-            
-            is_connected = "ONLINE (MQTT 连接成功, rc=0)" if conn_flag == 1.0 else "OFFLINE (MQTT 连接失败/断开)"
-            
-            if self.start_printing_joint:
-                self.get_logger().info(
-                    f'[{self.arm_id} joint_status] 状态数据: {is_connected} | 原始传输标志位: {conn_flag}'
-                )
-        except Exception as e:
-            self.get_logger().error(f'解析 joint_status 失败: {e}')
+        # 1. 订阅全局设备注册表（Transient Local QoS）
+        qos_profile = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL
+        )
+        self.registry_sub = self.create_subscription(
+            String,
+            '/registered_arms_list',
+            self.registry_callback,
+            qos_profile
+        )
 
-    def status_callback(self, msg):
-        """
-        处理运行状态
-        """
+        # 2. GUI 数据广播通道
+        self.global_status_pub = self.create_publisher(String, '/global_arm_status', 10)
+
+        # 3. 创建固定的客户端，避免在运行中重复、并发地创建同名临时节点
+        self.registry_client = self.create_client(Trigger, '/get_registered_arms')
+        # 用于记录正在进行的异步请求，防止在同一个服务未响应前重复发送
+        self.waiting_for_registry = False
+
+        # 4. 定时打包发送给 GUI (2Hz)
+        self.timer = self.create_timer(0.5, self.publish_global_status)
+        self.get_logger().info('多机动态监控节点已初始化。')
+
+    def registry_callback(self, msg):
+        try:
+            registered_data = json.loads(msg.data)
+            active_arm_ids = {info.get('name') for info in registered_data.values() if info.get('name')}
+
+            self.get_logger().info(f"收到注册表通知，当前注册在线机器数: {len(active_arm_ids)}")
+
+            # 1) 动态创建新上线的设备订阅
+            for arm_id in active_arm_ids:
+                if arm_id not in self.subs:
+                    self.get_logger().info(f"【发现新机器】: 正在为 [{arm_id}] 动态创建监控订阅...")
+                    
+                    self.arm_statuses[arm_id] = {
+                        "connection": "OFFLINE",
+                        "conn_flag": 0.0,
+                        "arm_status": "未知"
+                    }
+
+                    # 动态创建订阅
+                    joint_sub = self.create_subscription(
+                        JointState,
+                        f'/{arm_id}/joint_states',
+                        lambda msg, aid=arm_id: self.joint_callback(msg, aid),
+                        10
+                    )
+                    status_sub = self.create_subscription(
+                        String,
+                        f'/{arm_id}/arm_status',
+                        lambda msg, aid=arm_id: self.status_callback(msg, aid),
+                        10
+                    )
+
+                    self.subs[arm_id] = {
+                        'joint': joint_sub,
+                        'status': status_sub
+                    }
+
+            # 2) 销毁下线设备的订阅
+            to_remove = [aid for aid in self.subs if aid not in active_arm_ids]
+            for arm_id in to_remove:
+                self.get_logger().warn(f"【设备下线】: 正在释放 [{arm_id}] 的监控资源...")
+                self.destroy_subscription(self.subs[arm_id]['joint'])
+                self.destroy_subscription(self.subs[arm_id]['status'])
+                del self.subs[arm_id]
+                if arm_id in self.arm_statuses:
+                    del self.arm_statuses[arm_id]
+
+        except Exception as e:
+            self.get_logger().error(f"解析注册表广播发生异常: {e}")
+
+    def joint_callback(self, msg, arm_id):
+        try:
+            conn_flag = msg.position[0] if len(msg.position) > 0 else 0.0
+            is_connected = "ONLINE" if conn_flag == 1.0 else "OFFLINE"
+            
+            if arm_id in self.arm_statuses:
+                self.arm_statuses[arm_id]["connection"] = is_connected
+                self.arm_statuses[arm_id]["conn_flag"] = conn_flag
+        except Exception as e:
+            self.get_logger().error(f'[{arm_id}] 解析 joint_status 失败: {e}')
+
+    def status_callback(self, msg, arm_id):
         try:
             zh_status = self.status_translation.get(msg.data, msg.data)
-            if self.start_printing_status:
-                self.get_logger().info(f'[{self.arm_id} arm_status] 机械臂状态: {zh_status}')
+            if arm_id in self.arm_statuses:
+                self.arm_statuses[arm_id]["arm_status"] = zh_status
         except Exception as e:
-            self.get_logger().error(f'解析 arm_status 失败: {e}')
+            self.get_logger().error(f'[{arm_id}] 解析 arm_status 失败: {e}')
+
+    def publish_global_status(self):
+        try:
+            # 1. 尝试触发异步获取在线机械臂列表的请求
+            self.trigger_async_registry_query()
+
+            # 2. 直接将内存中的最新状态打包发给 GUI（实现真正的非阻塞运行）
+            msg = String()
+            msg.data = json.dumps(self.arm_statuses)
+            self.global_status_pub.publish(msg)
+        except Exception as e:
+            self.get_logger().error(f"打包发布全局状态发生异常: {e}")
+
+    def trigger_async_registry_query(self):
+        """
+        以完全非阻塞的方式发起异步服务呼叫。
+        如果服务未准备好或上一次呼叫还没结束，直接跳过，绝不卡死线程。
+        """
+        if self.waiting_for_registry:
+            return
+
+        if not self.registry_client.service_is_ready():
+            # 注册中心服务还没准备好，静默跳过，等待其上线
+            return
+
+        self.waiting_for_registry = True
+        req = Trigger.Request()
+        
+        # 异步调用并注册回调函数，当服务响应时会自动进入该回调
+        future = self.registry_client.call_async(req)
+        future.add_done_callback(self.registry_service_callback)
+
+    def registry_service_callback(self, future):
+        """
+        处理注册中心异步返回的数据
+        """
+        self.waiting_for_registry = False
+        try:
+            result = future.result()
+            if result and result.success:
+                arms_dict = json.loads(result.message)
+                # 在这里更新你的 active 机械臂状态基础信息
+                for sn, info in arms_dict.items():
+                    arm_id = info.get('name')
+                    if arm_id and arm_id not in self.arm_statuses:
+                        self.arm_statuses[arm_id] = {
+                            "connection": "OFFLINE",
+                            "conn_flag": 0.0,
+                            "arm_status": "未知"
+                        }
+            else:
+                self.get_logger().warn("异步请求注册中心成功，但其返回失败状态。")
+        except Exception as e:
+            self.get_logger().error(f"异步解析注册中心数据失败: {e}")
 
 
 def main(args=None):
     rclpy.init(args=args)
+    node = PlanningMonitorNode()
     
+    # 异步架构下，即使使用默认的单线程执行器（SingleThreadedExecutor）也会非常流畅稳定
     try:
-        while True:
-            # --- 1. 主菜单 ---
-            print("\n" + "="*45)
-            print("      机械臂监控系统 (主菜单)")
-            print("="*45)
-            print(" [操作选项]")
-            print("  - 输入机械臂 ID 进行连接并打开功能小菜单")
-            print("  - 输入 'exit' 或 'q' 退出程序")
-            print("-" * 45)
-            
-            target_arm_id = input("请输入要监控的机械臂 ID >> ").strip()
-            
-            if target_arm_id.lower() in ['exit', 'q']:
-                print("\n程序正在退出...")
-                break
-            
-            if not target_arm_id:
-                print("⚠️ 警告：机械臂 ID 不能为空！")
-                continue
-
-            # 实例化特定机械臂的监控节点
-            node = PlanningMonitorNode(target_arm_id)
-            
-            # 使用后台线程开启 ROS 2 回调监听，彻底避免阻塞终端输入
-            spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
-            spin_thread.start()
-
-            # --- 2. 交互式小菜单 ---
-            while True:
-                print(f"\n================ [{target_arm_id}] 监控小菜单 ================")
-                print(" [1] 实时查看 joint_status (连接状态与标志数据)")
-                print(" [2] 实时查看 arm_status (机械臂运行状态)")
-                print(" [3] 返回主菜单 (切换其他机械臂)")
-                print("==========================================================")
-                
-                choice = input("请选择操作序号 >> ").strip()
-                
-                if choice == '1':
-                    node.start_printing_joint = True
-                    input("\n>>> 正在输出实时数据，按下 [回车键] 停止并返回小菜单 >>\n")
-                    node.start_printing_joint = False
-                elif choice == '2':
-                    node.start_printing_status = True
-                    input("\n>>> 正在输出实时数据，按下 [回车键] 停止并返回小菜单 >>\n")
-                    node.start_printing_status = False
-                elif choice == '3':
-                    print(f"\n正在断开对 [{target_arm_id}] 的监听，准备返回主菜单...")
-                    break
-                else:
-                    print("⚠️ 输入错误，请输入 1、2 或 3。")
-
-            # 退出小菜单后，销毁节点
-            node.destroy_node()
-
-    except Exception as e:
-        print(f"程序运行中断: {e}")
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
 
 if __name__ == '__main__':
     main()
