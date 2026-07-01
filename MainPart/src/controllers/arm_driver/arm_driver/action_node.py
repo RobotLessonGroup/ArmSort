@@ -72,25 +72,9 @@ class ArmControlNode(Node):
         # ===================================================
         # 3. 物理机械臂客户端连接
         # ===================================================
-        self.mqtt_client = MQTTClient(mqtt_ip, mqtt_port, state_topic, control_topic)
+        self.mqtt_client = MQTTClient("127.0.0.1", 1883, "state", "control")
         if hasattr(self.mqtt_client, 'connect'):
             self.mqtt_client.connect()
-        
-        if hasattr(self.mqtt_client, 'loop_start'):
-            self.mqtt_client.loop_start()
-            self.get_logger().info(f'[{self.robot_name}] MQTT 后台网络循环线程已启动')
-        elif hasattr(self.mqtt_client, 'start'):
-            self.mqtt_client.start()
-
-        # ===================================================
-        # 4. 实例化动作控制类
-        # ===================================================
-        try:
-            self.arm_action = ArmActionPack(self.mqtt_client)
-            self.get_logger().info(f'[{self.robot_name}] 成功通过物理客户端初始化动作包实例。')
-        except Exception as e:
-            self.get_logger().warn(f'[{self.robot_name}] 无法以带参形式初始化动作包，尝试无参初始化... ({e})')
-            self.arm_action = ArmActionPack()
 
         # 5. 动态声明 Action 服务端（绑定回调组）
         action_name = f'{self.robot_name}/execute_arm_motion'
@@ -104,17 +88,17 @@ class ArmControlNode(Node):
         
         # 6. 指令映射字典
         self.command_map = {
-            9: self.arm_action.restore_initial_state,       
-            10: self.arm_action.bow,                        
-            0: self.arm_action.standby_and_release_claw,    
-            1: self.arm_action.pick_up_from_position_1,    
-            2: self.arm_action.pick_up_from_position_2,    
-            3: self.arm_action.pick_up_from_position_3,    
-            4: self.arm_action.pick_up_from_position_4,    
-            5: self.arm_action.place_at_position_5,        
-            6: self.arm_action.place_at_position_6,        
-            7: self.arm_action.place_at_position_7,        
-            8: self.arm_action.place_at_position_8,        
+            9: ArmActionPack.restore_initial_state,        # 原先的 "init"
+            10: ArmActionPack.bow,                         # 原先的 "bow"
+            0: ArmActionPack.standby_and_release_claw,     # 原先的 "0"
+            1: ArmActionPack.pick_up_from_position_1,     # 原先的 "1"
+            2: ArmActionPack.pick_up_from_position_2,     # 原先的 "2"
+            3: ArmActionPack.pick_up_from_position_3,     # 原先的 "3"
+            4: ArmActionPack.pick_up_from_position_4,     # 原先的 "4"
+            5: ArmActionPack.place_at_position_5,         # 原先的 "5"
+            6: ArmActionPack.place_at_position_6,         # 原先的 "6"
+            7: ArmActionPack.place_at_position_7,         # 原先的 "7"
+            8: ArmActionPack.place_at_position_8,         # 原先的 "8"      
         }
         self.get_logger().info(f'[{self.robot_name}] Action 服务端已上线，监听话题: {action_name}')
 
