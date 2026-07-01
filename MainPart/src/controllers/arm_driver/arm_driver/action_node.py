@@ -77,7 +77,7 @@ class ArmControlNode(Node):
                 
                 # 直接调用动作并将 self.mqtt_client 实例作为参数传递（此步为物理阻塞动作，直至到位）
                 action(self.mqtt_client)
-                time.sleep(0.8)  # 确保动作完成后再发送反馈，避免过早返回
+                time.sleep(13)  # 确保动作完成后再发送反馈，避免过早返回
                 
                 # 动作完成后发布反馈，例如：状态码 200 代表“物理动作已经执行完毕”
                 feedback_msg.status = 200
