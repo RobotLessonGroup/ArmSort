@@ -1,0 +1,9 @@
+# Goal (目标)：要执行的动作指令代号（例如：1代表init，2代表bow，3代表抓取等）
+int32 command
+---
+# Result (结果)：动作最终是否成功执行，以及错误码
+bool success
+int32 error_code
+---
+# Feedback (反馈)：动作执行过程中的状态码（例如：100代表移动中，101代表爪子闭合中）
+int32 status
