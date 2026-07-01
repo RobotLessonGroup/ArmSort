@@ -4,8 +4,6 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 import threading
 import sys
-import json
-import math
 
 # 1. 导入底层硬件 SDK
 from arm_sdk.hqyj_mqtt import MQTTClient
@@ -15,7 +13,7 @@ from arm_sdk.arm_info import get_arm_info
 class ArmStatusNode(Node):
     def __init__(self):
         super().__init__('arm_status_node')
-        # 默认直接开启手动模式，确保你 ros2 run 就能看到菜单
+        # 默认直接开启手动调试模式，确保你一启动就能看到控制菜单
         self.declare_parameter('manual_status', True)
         self.manual_status = self.get_parameter('manual_status').get_parameter_value().bool_value
 
@@ -25,7 +23,6 @@ class ArmStatusNode(Node):
         # 获取配置并解析字典
         try:
             info = get_arm_info()
-            # 严格适配你 arm_info.py 的字典结构
             if isinstance(info, dict) and 'mqtt' in info:
                 normal = info.get('normal', {})
                 mqtt = info.get('mqtt', {})
@@ -36,17 +33,18 @@ class ArmStatusNode(Node):
                 sub_t = mqtt.get('state_topic', 'state')
                 pub_t = mqtt.get('control_topic', 'control')
 
-                # 初始化机械臂资源
+                # 初始化该机械臂
                 self.setup_single_arm(arm_id, ip, port, sub_t, pub_t)
             else:
                 self.get_logger().error("未能解析到有效的配置数据，请检查 arm_info.yml")
         except Exception as e:
             self.get_logger().error(f"加载机械臂配置失败: {e}")
 
-        # 启动手动调试线程 (只要启动节点就运行)
-        self.input_thread = threading.Thread(target=self.manual_input_loop)
-        self.input_thread.daemon = True
-        self.input_thread.start()
+        # 启动手动调试线程
+        if self.manual_status:
+            self.input_thread = threading.Thread(target=self.manual_input_loop)
+            self.input_thread.daemon = True
+            self.input_thread.start()
 
         # 创建定时器：20Hz 并行发布数据
         self.timer = self.create_timer(0.05, self.timer_callback)
@@ -57,34 +55,19 @@ class ArmStatusNode(Node):
         mqtt_client = MQTTClient(ip, port, sub_t, pub_t)
         
         # 运行时存储
-        mqtt_client.latest_angles_rad = [0.0] * 6
-        mqtt_client.mqtt_conn_status = "OFFLINE" # 初始由 on_connect 接管
+        mqtt_client.mqtt_conn_status = "OFFLINE" # 初始默认离线
 
-        # --- 核心判定：只看 on_connect ---
+        # --- 核心判定：只看 on_connect，完全不处理 on_message ---
         def patch_on_connect(client_obj, userdata, flags, rc):
             if rc == 0:
-                # 为了不干扰你的菜单显示，把这个打印稍微缩减
                 print(f"\n[系统通知] {arm_id} MQTT连接成功 (rc=0)")
                 mqtt_client.mqtt_conn_status = "ONLINE"
             else:
                 print(f"\n[系统通知] {arm_id} MQTT连接失败 (rc={rc})")
                 mqtt_client.mqtt_conn_status = "OFFLINE"
 
-        def patch_on_message(client_obj, userdata, msg):
-            try:
-                payload = json.loads(msg.payload.decode())
-                if "version_2_0" in payload:
-                    data_list = payload["version_2_0"].get("data", [])
-                    for item in data_list:
-                        if item.get("data_attr") == "angle":
-                            raw = item.get("data_val", [])
-                            mqtt_client.latest_angles_rad = [
-                                (float(v) - 500.0) / 500.0 * (math.pi / 2.0) for v in raw
-                            ]
-            except: pass
-
+        # 仅覆盖 on_connect 连接回调
         mqtt_client.client.on_connect = patch_on_connect
-        mqtt_client.client.on_message = patch_on_message
 
         # 注册发布者
         self.arms_data[arm_id] = {
@@ -97,16 +80,14 @@ class ArmStatusNode(Node):
 
     def manual_input_loop(self):
         """
-        你要的调试终端代码，强制在这里运行
+        手动调试终端
         """
-        # 等待初始化完成
         import time
-        time.sleep(1)
+        time.sleep(0.5)
         
         ids = list(self.arms_data.keys())
         while rclpy.ok():
             try:
-                # 打印菜单
                 print("\n================ 机械臂状态调试终端 ================")
                 for i, aid in enumerate(ids):
                     print(f" [{i+1}] {aid} (当前手动状态: {self.arms_data[aid]['manual_state_val']})")
@@ -125,23 +106,33 @@ class ArmStatusNode(Node):
 
     def timer_callback(self):
         """
-        并行发布：角度和状态在同一个循环里并行发出
+        并行发布：角度数据 (joint_states) 内部也直接传输 on_connect 的检查状态
         """
         for arm_id, data in self.arms_data.items():
-            # 1. 发布角度
+            # 1. 发布关节角度话题 (用 1.0/0.0 作为标志，传输 on_connect 的数据)
             js = JointState()
             js.header.stamp = self.get_clock().now().to_msg()
             js.name = data['joint_names']
-            js.position = data['mqtt'].latest_angles_rad
+            
+            if self.manual_status:
+                if data['manual_state_val'] == "ONLINE":
+                    js.position = [1.0] * 6  # 连接成功标志
+                else:
+                    js.position = [0.0] * 6  # 离线或异常标志
+            else:
+                # 正常模式：数值完全受 on_connect 的 mqtt_conn_status 控制
+                if data['mqtt'].mqtt_conn_status == "ONLINE":
+                    js.position = [1.0] * 6
+                else:
+                    js.position = [0.0] * 6
+            
             data['joint_pub'].publish(js)
 
-            # 2. 发布状态
+            # 2. 发布运行状态话题
             status_msg = String()
             if self.manual_status:
-                # 调试模式由 manual_state_val 决定
                 status_msg.data = data['manual_state_val']
             else:
-                # 正常模式由 on_connect 决定
                 status_msg.data = data['mqtt'].mqtt_conn_status
             
             data['status_pub'].publish(status_msg)
