@@ -2,6 +2,8 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 from rclpy.action import ActionClient  # 导入 Action 客户端库
+from rclpy.executors import MultiThreadedExecutor  # 核心修改：引入多线程执行器
+from rclpy.callback_groups import ReentrantCallbackGroup  # 核心修改：引入并发回调组
 import sys
 import threading
 import json  # 导入 JSON 解析库
@@ -28,6 +30,9 @@ class PlanningControlNode(Node):
     def __init__(self):
         super().__init__('planning_control_node')
         
+        # 创建可重入回调组，确保多机网络请求与多话题响应之间互不阻塞
+        self.callback_group = ReentrantCallbackGroup()
+        
         # 1. 初始化动态 Action 客户端字典，键为机器人名称，值为对应的 ActionClient 实例
         self.action_clients = {}
 
@@ -44,12 +49,13 @@ class PlanningControlNode(Node):
             self.input_thread.start()
         else:
             self.get_logger().info('检测到由 arm_bringup 启动：切换为【接收/转发模式】。')
-            # 订阅来自 /upper_control_cmd 的 JSON 格式字符串指令
+            # 订阅来自 /upper_control_cmd 的 JSON 格式字符串指令（绑定回调组）
             self.auto_sub = self.create_subscription(
                 String,
                 '/upper_control_cmd', 
                 self.upper_control_callback,
-                10
+                10,
+                callback_group=self.callback_group
             )
 
     def get_action_client(self, robot_name):
@@ -60,7 +66,14 @@ class PlanningControlNode(Node):
             # 拼接得到该机器人特有的 Action 命名空间话题，例如 /Arm_A/execute_arm_motion
             action_topic = f'/{robot_name}/execute_arm_motion'
             self.get_logger().info(f'正在创建并注册指向 [{robot_name}] 的动作客户端，话题为: {action_topic}')
-            self.action_clients[robot_name] = ActionClient(self, ArmCommand, action_topic)
+            
+            # 核心修改：将动态创建的 ActionClient 同样绑定到并发回调组中
+            self.action_clients[robot_name] = ActionClient(
+                self, 
+                ArmCommand, 
+                action_topic, 
+                callback_group=self.callback_group
+            )
         return self.action_clients[robot_name]
 
     def user_input_loop(self):
@@ -155,12 +168,12 @@ class PlanningControlNode(Node):
 
         self.get_logger().info(f'[{robot_name}] 已发送整型指令目标: {cmd_id}')
         
-        # 异步发送 Goal，通过 lambda 表达式将特定的 robot_name 绑定到反馈和响应回调中
-        self._send_goal_future = client.send_goal_async(
+        # 核心修改：取消类成员变量 self._send_goal_future，改为局部变量，彻底防止多机竞态覆盖
+        send_goal_future = client.send_goal_async(
             goal_msg,
             feedback_callback=lambda feedback_msg: self.feedback_callback(feedback_msg, robot_name)
         )
-        self._send_goal_future.add_done_callback(
+        send_goal_future.add_done_callback(
             lambda future: self.goal_response_callback(future, robot_name)
         )
 
@@ -174,8 +187,10 @@ class PlanningControlNode(Node):
             return
 
         self.get_logger().info(f'[{robot_name}] 任务目标已被接受，正在执行中...')
-        self._get_result_future = goal_handle.get_result_async()
-        self._get_result_future.add_done_callback(
+        
+        # 核心修改：取消类成员变量 self._get_result_future，改为局部变量
+        get_result_future = goal_handle.get_result_async()
+        get_result_future.add_done_callback(
             lambda future: self.get_result_callback(future, robot_name)
         )
 
@@ -200,8 +215,13 @@ class PlanningControlNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = PlanningControlNode()
+    
+    # 核心修改：配合服务端的分布式升级，客户端同样采用多线程执行器
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
