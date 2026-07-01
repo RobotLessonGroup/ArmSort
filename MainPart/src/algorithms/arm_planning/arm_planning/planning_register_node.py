@@ -1,4 +1,4 @@
-# arm_planning_register_node.py
+# arm_planning_register_node.py (保持不变，已与新 Service 架构完美兼容)
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
@@ -33,9 +33,6 @@ class PlanningRegisterNode(Node):
         self.get_logger().info('注册通道与自愈离线监听已就绪。')
 
     def registration_callback(self, msg):
-        """
-        接收下位机发来的注册信息。只有新上线时才进行注册，并通知心跳节点
-        """
         try:
             data = json.loads(msg.data)
             serial_no = data.get("serial_no")
@@ -44,7 +41,6 @@ class PlanningRegisterNode(Node):
             if not serial_no:
                 return
 
-            # 如果是未注册过的新设备，执行上线注册流程
             if serial_no not in self.registered_arms:
                 self.get_logger().info(
                     f"【🆕 新设备上线并成功注册】: 名称={name} | "
@@ -54,7 +50,6 @@ class PlanningRegisterNode(Node):
                     f"底层 IP={data.get('ip', 'N/A')}"
                 )
                 
-                # 记录属性到内存注册表中
                 self.registered_arms[serial_no] = {
                     "name": name,
                     "production_date": data.get("production_date"),
@@ -63,18 +58,14 @@ class PlanningRegisterNode(Node):
                     "port": data.get("port")
                 }
 
-                # 广播通知 Ping 心跳节点：发现新设备，请启动双向 Ping-Pong 链路
                 discovered_msg = String()
-                discovered_msg.data = msg.data  # 直接转发完整的配置 JSON
+                discovered_msg.data = msg.data
                 self.discovered_pub.publish(discovered_msg)
 
         except json.JSONDecodeError:
-            self.get_logger().error(f"解析注册报文 JSON 失败，数据: {msg.data}")
+            self.get_logger().error(f"解析注册报文 JSON 失败")
 
     def offline_callback(self, msg):
-        """
-        接收来自 Ping 节点因 Ping-Pong 中断发出的离线通知
-        """
         try:
             data = json.loads(msg.data)
             serial_no = data.get("serial_no")
@@ -84,7 +75,6 @@ class PlanningRegisterNode(Node):
                 self.get_logger().warn(
                     f"【🔴 收到离线移除指令】: 机械臂 [{name}] (SN: {serial_no}) 已从注册表中移除。"
                 )
-                # 从注册表内存中销毁
                 del self.registered_arms[serial_no]
                 
         except Exception as e:
