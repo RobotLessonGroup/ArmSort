@@ -1,4 +1,4 @@
-from interfaces import ActionController
+from Communication.action_controller import ActionController
 import time
 
 def main():

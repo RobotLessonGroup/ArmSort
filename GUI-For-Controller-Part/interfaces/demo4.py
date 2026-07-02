@@ -3,7 +3,7 @@ import sys
 from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QTextEdit, QPushButton
 from PyQt5.QtCore import QTimer
 # 导入刚写好的 status_controller 接口文件
-from interfaces import GlobalStatusController
+from Communication.status_controller import GlobalStatusController
 
 class RobotMonitorGui(QWidget):
     def __init__(self):

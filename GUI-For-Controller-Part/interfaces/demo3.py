@@ -2,7 +2,7 @@
 import cv2
 import time
 # 导入我们刚写的 image_controller 模块
-from interfaces import shutdown_all_image_controllers, get_latest_frame
+from Communication.image_controller import shutdown_all_image_controllers, get_latest_frame
 
 def ai_inference_loop():
     print("开始进入 AI 决策/视觉算法循环...")

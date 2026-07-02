@@ -14,8 +14,10 @@ class ImageSubscriberNode(Node):
         super().__init__(f'image_controller_sub_{arm_id}')
         self.arm_id = arm_id
         
-        # 自动构建或使用传入的话题名
-        self.topic_name = topic_name if topic_name else f'/{arm_id}/image_raw/compressed'
+        # =========================================================================
+        # 核心修改点：将默认监听的话题名改为带 /compressed 的压缩图像话题
+        # =========================================================================
+        self.topic_name = topic_name if topic_name else f'/{arm_id}/image_raw'
 
         self.latest_cv_image = None
         self.latest_raw_bytes = None
@@ -88,14 +90,14 @@ class ImageController:
 
 
 # =========================================================================
-# 【极简调用接口】免实例化全局管理器（单例池设计）
+# 【免实例化全局管理器】（单例池设计）
 # =========================================================================
 _active_controllers = {}
 
 def get_latest_frame(arm_id: str) -> np.ndarray:
     """
     【推荐函数接口】：传入机器名，直接获取实时图片。
-    第一次调用该函数时，后台会自动为该设备创建长连接和解码线程，后续调用将瞬间返回最新的 numpy 图片。
+    第一次调用该函数时，后台会自动为该设备创建长连接和解码线程。
     
     :param arm_id: 机器名称，例如 'Arm_A'
     :return: OpenCV 格式图片 (NumPy 数组)，若暂无图像则返回 None

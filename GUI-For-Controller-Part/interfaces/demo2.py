@@ -1,4 +1,4 @@
-from interfaces import get_registered_arms, get_machine_details, is_machine_online
+from Communication.register_controller import get_registered_arms, get_machine_details, is_machine_online
 
 def main():
     # 1. 获取注册中心的所有已注册机械臂信息
