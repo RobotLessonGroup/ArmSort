@@ -14,14 +14,13 @@ def load_model(model_path="runs/detect/train/weights/best.onnx"):
         _MODEL_NET = cv2.dnn.readNetFromONNX(model_path)
     return _MODEL_NET
 
-
-def predict_single_image(img, model_path="runs/detect/train/weights/best.onnx", min_area=20000, conf_threshold=0.75):
+def predict_single_image1(img, model, min_area=20000, conf_threshold=0.75):
     """
     对单张传入的图片进行预测，并返回物体对应的四个角及中心点坐标。
     
     参数:
         img: 输入的图像（OpenCV 读取的 Numpy 数组，BGR 格式）
-        model_path: ONNX 模型的路径
+        model: 已加载的 YOLO 模型
         min_area: 过滤检测框的最小面积阈值
         conf_threshold: 置信度阈值
         
@@ -37,8 +36,6 @@ def predict_single_image(img, model_path="runs/detect/train/weights/best.onnx", 
             ...
         ]
     """
-    # 1. 确保模型已经加载
-    model = load_model(model_path)
     
     # 2. 动态获取传入图像的高度和宽度
     height, width = img.shape[:2]
@@ -66,10 +63,13 @@ def predict_single_image(img, model_path="runs/detect/train/weights/best.onnx", 
     class_ids = []
     output = outputs[0]
     
-    # 6. 解析检测结果候选框
+    # ------------------ 纠错修改 1：解析检测结果候选框 ------------------
     for i in range(rows):
         classes_scores = output[i][4:]
-        minScore, maxScore, minClassLoc, (x, maxClassIndex) = cv2.minMaxLoc(classes_scores)
+        
+        # 使用 NumPy 的 argmax 安全快速地获取最大概率值的列索引（即真正的 Class ID）
+        maxClassIndex = int(np.argmax(classes_scores))
+        maxScore = float(classes_scores[maxClassIndex])
         
         if maxScore >= conf_threshold:
             # 转换为 [xmin, ymin, width, height] 格式，供 NMS 算法使用
@@ -81,7 +81,7 @@ def predict_single_image(img, model_path="runs/detect/train/weights/best.onnx", 
             ]
             boxes.append(box)
             scores.append(maxScore)
-            class_ids.append(maxClassIndex)
+            class_ids.append(maxClassIndex) # 此时写入 class_ids 中的将是真实的类别
             
     # 7. 非极大值抑制（NMS）合并重叠框
     result_boxes = cv2.dnn.NMSBoxes(boxes, scores, 0.25, 0.45, 0.5)
@@ -144,13 +144,17 @@ if __name__ == "__main__":
     cv2.rectangle(test_img, (200, 200), (400, 400), (0, 0, 255), -1)
     
     print("正在运行单张图片推理功能...")
-    # 调用预测函数。注意：因为是模拟图，你本地可能需要有真正的最好模型 best.onnx 才能得到正确的输出。
+    # 核心纠错 2：测试运行时，必须传入已载入的模型实例，不能直接传路径字符串
     try:
-        results = predict_single_image(
+        model_path = "runs/detect/train/weights/best.onnx"
+        # 先加载模型对象
+        model_instance = load_model(model_path)
+        
+        results = predict_single_image1(
             img=test_img, 
-            model_path="runs/detect/train/weights/best.onnx", 
-            min_area=1000,       # 测试时调小面积，方便更容易捕捉模拟图形
-            conf_threshold=0.15  # 测试时调低置信度
+            model=model_instance,  # 传入载入后的模型对象
+            min_area=1000,         # 测试时调小面积，方便更容易捕捉模拟图形
+            conf_threshold=0.15    # 测试时调低置信度
         )
         
         print("\n=== 推理测试运行成功 ===")
