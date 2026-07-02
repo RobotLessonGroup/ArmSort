@@ -1,0 +1,2 @@
+from .SystemRegister.Register import create_arm_config
+from .SystemRegister.Register import get_lshw_serial
