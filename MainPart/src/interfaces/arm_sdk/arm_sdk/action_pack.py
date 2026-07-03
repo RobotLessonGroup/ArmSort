@@ -66,3 +66,17 @@ class ArmActionPack:
     def restore_initial_state(cls, mqtt_client: MQTTClient):
         """恢复初始状态"""
         mqtt_client.arm_group_control(9, 1)
+
+    @classmethod
+    def pick_up_and_place(cls, mqtt_client: MQTTClient, pick_position: int, place_position: int):
+        """抓取并放置"""
+        if pick_position not in range(1, 5) or place_position not in range(5, 9):
+            raise ValueError("抓取位置应在 1-4，放置位置应在 5-8")
+        
+        # 抓取动作
+        mqtt_client.arm_group_control(pick_position, 1)
+        time.sleep(5)  # 等待抓取完成
+        
+        # 放置动作
+        mqtt_client.arm_group_control(place_position, 1)
+        time.sleep(5)  # 等待放置完成

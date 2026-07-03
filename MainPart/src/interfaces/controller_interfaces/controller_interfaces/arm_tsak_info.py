@@ -127,15 +127,29 @@ if __name__ == '__main__':
     # 临时测试文件路径（避免污染默认文件）
     test_path = './test_arm_tasks.yml'
     
-    # 模拟多台机械臂的任务数据
+    # =========================================================================
+    # 修正点：将自测模拟数据全部修改为与抓取（pick）相关的纯抓取任务流
+    # =========================================================================
     sample_tasks = {
         'Arm_A': [
-            {'task_id': '001', 'action': 'move_to_home', 'speed': 50},
-            {'task_id': '002', 'action': 'pick', 'position': [0.5, 0.2, 0.1]}
+            {
+                'task_id': '001', 
+                'action': 'pick', 
+                'target_item': 'red_block', 
+                'target_class_id': 0, 
+                'speed': 40,
+                'description': '模拟抓取红色积木'
+            }
         ],
         'Arm_B': [
-            {'task_id': '101', 'action': 'wait', 'duration': 5.0},
-            {'task_id': '102', 'action': 'place', 'position': [-0.3, 0.4, 0.15]}
+            {
+                'task_id': '101', 
+                'action': 'pick', 
+                'target_item': 'yellow_cylinder', 
+                'target_class_id': 1, 
+                'speed': 50,
+                'description': '模拟抓取黄色圆柱体'
+            }
         ]
     }
     
@@ -153,17 +167,25 @@ if __name__ == '__main__':
         # 3. 测试：读取指定设备 Arm_A 的任务
         arm_a_tasks = get_arm_tasks('Arm_A', file_path=test_path)
         print(f"3. 读取 Arm_A 单独任务测试: 获取到 {len(arm_a_tasks)} 条任务")
+        print(f"    Arm_A 任务详情: {arm_a_tasks}")
         
         # 4. 测试：单独修改 Arm_B 的任务，并不干扰 Arm_A
         new_b_tasks = [
-            {'task_id': '103', 'action': 'emergency_stop'}
+            {
+                'task_id': '102', 
+                'action': 'pick', 
+                'target_item': 'blue_box', 
+                'target_class_id': 2, 
+                'speed': 35,
+                'description': '更新：模拟抓取蓝色方盒'
+            }
         ]
         save_arm_tasks('Arm_B', new_b_tasks, file_path=test_path)
         
         # 重新读取并验证
         final_tasks = load_all_tasks(file_path=test_path)
         print("4. 更新单台设备后结果验证:")
-        print(f"  - Arm_A 任务数（应为 2）: {len(final_tasks.get('Arm_A', []))}")
+        print(f"  - Arm_A 任务数（应为 1）: {len(final_tasks.get('Arm_A', []))}")
         print(f"  - Arm_B 任务数（应为 1）: {len(final_tasks.get('Arm_B', []))}")
         print(f"    Arm_B 详细任务: {final_tasks.get('Arm_B')}")
         

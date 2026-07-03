@@ -38,6 +38,9 @@ setup(
 
             # 5. 注册上层心跳维持发送端（Ping-Pong 心跳维持）
             'planning_ping_node = arm_planning.planning_ping_node:main',
+            
+            # 6. 注册上层规划协调器（图像识别 + 规划算法 + 动作控制）
+            'planning_coordinator_node = arm_planning.planning_coordinator_node:main',
         ],
     },
 )
