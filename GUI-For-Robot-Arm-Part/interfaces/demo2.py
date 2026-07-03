@@ -1,4 +1,3 @@
-# demo2.py
 import sys
 import threading
 import rclpy
@@ -7,12 +6,12 @@ from std_msgs.msg import String
 
 # 导入 PyQt5 相关组件
 from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QGroupBox
-from PyQt5.QtCore import pyqtSignal, QObject
+from PyQt5.QtCore import pyqtSignal, QObject, QTimer  # 引入 QTimer 用于延时初始化查询
 
 # 导入底层硬件配置获取函数，用于确定本机绑定的机械臂 ID
 from SystemConfig.arm_info import get_arm_info
 
-# 导入上一阶段定义好的状态管理器接口
+# 导入包含服务获取接口的状态管理器
 from SystemStatus.status_manager import StatusManager
 
 
@@ -31,7 +30,7 @@ class GuiNode(Node):
         super().__init__('gui_control_node')
         self.bridge = bridge
         
-        # 1. 动态获取本机绑定的机械臂 ID（实现只能修改自己状态的核心）
+        # 1. 动态获取本机绑定的机械臂 ID
         self.arm_id = 'Arm_A'  # 默认备用值
         try:
             info = get_arm_info()
@@ -58,7 +57,7 @@ class GuiNode(Node):
 
 class ArmControlGUI(QWidget):
     """
-    PyQt5 主界面窗口类（锁定本机专属设备，无下拉框）
+    PyQt5 主界面窗口类
     """
     def __init__(self, node, bridge):
         super().__init__()
@@ -77,13 +76,16 @@ class ArmControlGUI(QWidget):
         # 关联桥接信号的回调函数
         self.bridge.status_received.connect(self.update_status_label)
 
+        # 启动延时单次定时器：窗口完全显示 500ms 后，主动通过服务获取一次当前的初始状态
+        QTimer.singleShot(500, self.query_status)
+
     def init_ui(self):
         self.setWindowTitle(f"机械臂状态控制终端 - {self.arm_id}")
-        self.resize(400, 220)
+        self.resize(400, 240)
         
         main_layout = QVBoxLayout()
         
-        # 1. 状态控制区域 (去除了 QComboBox 下拉框，仅允许操作本机 arm_id)
+        # 1. 状态控制区域
         control_group = QGroupBox("控制面板")
         control_layout = QVBoxLayout()
         
@@ -107,7 +109,7 @@ class ArmControlGUI(QWidget):
         control_group.setLayout(control_layout)
         main_layout.addWidget(control_group)
         
-        # 2. 状态反馈监视区域 (仅实时展示本机机械臂的状态)
+        # 2. 状态反馈监视区域（增加“刷新状态”按钮）
         monitor_group = QGroupBox("状态实时监视器")
         monitor_layout = QHBoxLayout()
         
@@ -116,34 +118,93 @@ class ArmControlGUI(QWidget):
         self.status_label.setStyleSheet("font-weight: bold; color: gray; font-size: 14px;")
         monitor_layout.addWidget(self.status_label)
         
+        # 弹性空间占位，使按钮靠右靠拢
+        monitor_layout.addStretch()
+        
+        # 新增：手动获取状态按钮，显式地利用服务进行单次同步查询
+        self.btn_refresh = QPushButton("刷新状态")
+        self.btn_refresh.setFixedWidth(80)
+        self.btn_refresh.setStyleSheet("background-color: #f0f0f0; border-radius: 3px;")
+        monitor_layout.addWidget(self.btn_refresh)
+        
         monitor_group.setLayout(monitor_layout)
         main_layout.addWidget(monitor_group)
         
         self.setLayout(main_layout)
         
-        # 3. 按钮点击事件，调用 status_manager 接口向本机专属 Topic 发送控制指令
+        # 3. 按钮点击事件
         self.btn_online.clicked.connect(lambda: self.send_status("1"))
         self.btn_offline.clicked.connect(lambda: self.send_status("2"))
         self.btn_maintain.clicked.connect(lambda: self.send_status("3"))
         self.btn_recovery.clicked.connect(lambda: self.send_status("4"))
+        
+        # 新增：绑定刷新状态服务的回调
+        self.btn_refresh.clicked.connect(self.query_status)
 
     def send_status(self, status_code):
-        # 严格限制：只能向本机的 arm_id 写入状态
+        # 只能向本机的 arm_id 写入状态
         self.status_manager.change_status(self.arm_id, status_code)
+
+    def query_status(self):
+        """
+        通过后台独立线程主动调用状态获取服务，避免网络阻塞导致 PyQt 界面卡顿。
+        """
+        # 禁用刷新按钮，防止用户连续快速点击造成并发冲突
+        self.btn_refresh.setEnabled(False)
+        self.btn_refresh.setText("获取中...")
+        threading.Thread(target=self._query_status_worker, daemon=True).start()
+
+    def _query_status_worker(self):
+        """
+        后台服务调用线程体。
+        """
+        try:
+            # 主动调用新增加的服务接口查询状态
+            status = self.status_manager.get_status(self.arm_id, timeout_sec=0.5)
+            if status:
+                # 跨线程安全地通过 RosBridge 信号将状态回传给主 UI 线程进行更新
+                self.bridge.status_received.emit(self.arm_id, status)
+            else:
+                self.node.get_logger().warn(f"主动获取设备 [{self.arm_id}] 状态服务超时或失败")
+        except Exception as e:
+            self.node.get_logger().error(f"主动状态查询发生异常: {e}")
+        finally:
+            # 恢复按钮状态（由于涉及 UI 控件修改，需确保线程安全性，在 PyQt 中可直接调用）
+            self.btn_refresh.setEnabled(True)
+            self.btn_refresh.setText("刷新状态")
 
     def update_status_label(self, arm_id, status_str):
         """
-        跨线程安全地更新 GUI 界面对应的状态标签
+        跨线程安全地更新 GUI 界面对应的状态标签（兼容隐藏状态 BUSY 和标准代号的双重解析）
         """
         if arm_id == self.arm_id:
-            self.status_label.setText(status_str)
-            # 根据状态设置不同的样式颜色
-            if status_str == "ONLINE":
+            # 1. 通过 StatusManager 公开接口动态“获取”包含隐藏状态的完整映射表
+            try:
+                codes = self.status_manager.get_valid_codes(include_hidden=True)
+                statuses = self.status_manager.get_valid_statuses(include_hidden=True)
+                status_map = dict(zip(codes, statuses))
+            except Exception as e:
+                status_map = self.status_manager.status_mapping
+                self.node.get_logger().error(f"获取状态映射表失败: {e}")
+
+            # 2. 解析获取到的状态（支持代码 "5" 或字符 "BUSY"）
+            resolved_status = status_str
+            if status_str in status_map:
+                resolved_status = status_map[status_str]
+
+            # 更新界面文本
+            self.status_label.setText(resolved_status)
+            
+            # 3. 根据状态设置对应的样式颜色
+            if resolved_status == "ONLINE":
                 self.status_label.setStyleSheet("font-weight: bold; color: green; font-size: 14px;")
-            elif status_str == "MAINTENANCE":
+            elif resolved_status == "MAINTENANCE":
                 self.status_label.setStyleSheet("font-weight: bold; color: orange; font-size: 14px;")
-            elif status_str == "RECOVERY":
+            elif resolved_status == "RECOVERY":
                 self.status_label.setStyleSheet("font-weight: bold; color: blue; font-size: 14px;")
+            elif resolved_status == "BUSY":
+                # 动态获取到的 BUSY 状态渲染为紫色
+                self.status_label.setStyleSheet("font-weight: bold; color: purple; font-size: 14px;")
             else:  # OFFLINE
                 self.status_label.setStyleSheet("font-weight: bold; color: red; font-size: 14px;")
 
