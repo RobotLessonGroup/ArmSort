@@ -19,6 +19,7 @@ from rclpy.executors import MultiThreadedExecutor
 # 核心修改：引入互斥回调组，确保图像接收不产生并发冲突
 from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
 from arm_interfaces.action import ArmCommand 
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 # =========================================================================
 # 动态添加家目录 ~/.smartarm/动态 Python 路径，确保可以从隐藏目录直接导入
@@ -140,6 +141,28 @@ class PlanningCoordinatorNode(Node):
         )
         self.get_logger().info(f'已创建外部协调指令接收话题: /{self.arm_id}/coordinator_command')
 
+        # =========================================================================
+        # 订阅机械臂实时状态话题，使用高兼容性 QoS 并连接到正确的話题名称 /arm_status
+        # =========================================================================
+        self.status_lock = threading.Lock()
+        self.latest_arm_status = "OFFLINE"  # 默认状态初始化为离线状态
+
+        # 构造最高兼容度的 QoS 订阅策略 (BEST_EFFORT + VOLATILE 可接入任何类型的 Publisher)
+        compat_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT, # 允许接收 Best Effort 或 Reliable 话题
+            durability=DurabilityPolicy.VOLATILE       # 允许接收 Volatile 或 Transient Local 话题
+        )
+
+        self.arm_status_sub = self.create_subscription(
+            String,
+            f'/{self.arm_id}/arm_status',
+            self.arm_status_callback,
+            compat_qos,
+            callback_group=self.callback_group
+        )
+        self.get_logger().info(f'已订阅机械臂状态获取话题: /{self.arm_id}/arm_status')
+
         # 10. 创建发布者
         self.command_pub = self.create_publisher(
             Point, f'/{self.arm_id}/grab_command', 10
@@ -165,6 +188,21 @@ class PlanningCoordinatorNode(Node):
         self.worker_thread.start()
 
         self.get_logger().info("PlanningCoordinatorNode 初始化完成。")
+
+    def arm_status_callback(self, msg):
+        """
+        更新机械臂实时状态信息的回调函数
+        """
+        status_received = msg.data.strip()
+        with self.status_lock:
+            old_status = self.latest_arm_status
+            self.latest_arm_status = status_received
+        
+        # 仅在状态发生改变时输出日志，避免高频刷屏
+        if status_received != old_status:
+            self.get_logger().info(
+                f"【状态订阅调试】收到状态更新: 从 '{old_status}' 变更为 '{status_received}'"
+            )
 
     def send_action_goal_sync(self, cmd_id):
         """
@@ -233,6 +271,27 @@ class PlanningCoordinatorNode(Node):
                 self.current_task_status = "PICKING"  # 进入拾取动作阶段
 
             self.get_logger().info(f"【队列处理】开始执行：抓取位 {pick_pos} -> 放置位 {place_pos}")
+
+            # ----------------- 状态校验机制 -----------------
+            # 在执行具体的抓取动作（第一步）前，检查机械臂当前的运行状态。
+            # 允许在 AVAILABLE 或 BUSY 状态下运行抓取（因为任务一旦注入，规划器就会主动将状态切为 BUSY）。
+            # 如果是 OFFLINE、MAINTENANCE 或 RECOVERY 则挂起并等待。
+            last_log_time = 0.0
+            while rclpy.ok():
+                with self.status_lock:
+                    current_status = self.latest_arm_status.strip().upper()
+                
+                if current_status in ["AVAILABLE", "BUSY"]:
+                    self.get_logger().info(f"【状态检查】机械臂状态确认: {current_status}。准备开始执行抓取动作。")
+                    break
+                else:
+                    now = time.time()
+                    if now - last_log_time >= 3.0:
+                        self.get_logger().warn(
+                            f"【状态检查阻断】当前机械臂状态为 [{current_status}] (不符合可执行条件 AVAILABLE 和 BUSY)，挂起抓取动作。等待中..."
+                        )
+                        last_log_time = now
+                    time.sleep(0.1)
 
             # ----------------- 步骤 1：特定位置抓起 -----------------
             self.get_logger().info(f"【队列处理】第一步：执行抓取位置 {pick_pos}")
@@ -375,7 +434,7 @@ class PlanningCoordinatorNode(Node):
         # 2. 绘制象限槽位文本
         font = cv2.FONT_HERSHEY_SIMPLEX
         font_scale = 0.8
-        color = (0, 0, 255)
+        color = (0, 255, 255) # 黄色标注
         thickness = 2
         
         cv2.putText(frame, "Slot 1 (TL)", (20, 40), font, font_scale, color, thickness, cv2.LINE_AA)
@@ -451,15 +510,44 @@ class PlanningCoordinatorNode(Node):
                 self.current_task_status = "IDLE"
                 self.state = "IDLE"
 
-                # 重置机械臂状态为 "ONLINE" (对应代号 "1")
-                arm_status_msg = String()
-                arm_status_msg.data = "1"
-                self.arm_status_control_pub.publish(arm_status_msg)
+                # =========================================================================
+                # 核心安全性修正：
+                # 只有当机械臂当前状态确实为 BUSY 时，才允许通过发布重置信号 "1" 将其切回 AVAILABLE。
+                # 如果用户在任务执行期间，手动将状态切为了 MAINTENANCE、OFFLINE、RECOVERY，
+                # 规划器绝对不能主动用 "1" (ONLINE) 强制覆盖和篡改它！这保障了底层锁定的安全性。
+                # =========================================================================
+                with self.status_lock:
+                    current_status = self.latest_arm_status.strip().upper()
+
+                if current_status == "BUSY":
+                    arm_status_msg = String()
+                    arm_status_msg.data = "1"
+                    self.arm_status_control_pub.publish(arm_status_msg)
+                    self.get_logger().info("【任务完成】当前处于 BUSY 状态，规划器已自动重置机械臂为 AVAILABLE。")
+                else:
+                    self.get_logger().warn(
+                        f"【任务完成】检测到当前机械臂处于非 BUSY 状态 (当前状态为: [{self.latest_arm_status}])，规划器放弃发布 AVAILABLE 重置信号，以防篡改安全锁定状态。"
+                    )
 
         else:
             # ----------------- 空闲监控阶段：扫描分类区并决定塞入队列 -----------------
             if self.state != "IDLE":
                 self.state = "IDLE"
+
+            # =========================================================================
+            # 新增保护逻辑：仅在机械臂状态为 AVAILABLE 时，才允许启动新一轮的目标扫描与任务注入。
+            # 这能防止当处于 MAINTENANCE、OFFLINE、RECOVERY 或 BUSY 状态时，视觉算法
+            # 误触发新任务并强制将状态覆盖为 BUSY（代号 "5"）。
+            # =========================================================================
+            with self.status_lock:
+                current_arm_status = self.latest_arm_status.strip().upper()
+
+            if current_arm_status != "AVAILABLE":
+                if self._frame_count % 60 == 0:
+                    self.get_logger().info(
+                        f"【扫描控制】机械臂状态当前为 [{self.latest_arm_status}]，暂不符合执行条件 (需为 AVAILABLE)，跳过任务扫描。"
+                    )
+                return
 
             tasks = []
             if get_arm_tasks is not None:
@@ -527,7 +615,7 @@ class PlanningCoordinatorNode(Node):
                             f"【扫描记录】检测到潜在任务目标: 类别 {detected_class_id} 处于槽位 {slot_id + 1}，坐标: ({cx:.1f}, {cy:.1f})"
                         )
 
-            # 2. 将扫描到的所有匹配坐标，批量写入/注入到 tasks 列表中
+            # 2. 将扫描到的所有匹配坐标，批量写入/注入 to tasks 列表中
             for task in tasks:
                 t_class_id = task.get('target_class_id')
                 if t_class_id is not None:
@@ -536,7 +624,7 @@ class PlanningCoordinatorNode(Node):
                         cx, cy = detected_targets[t_class_id]['center']
                         task['position'] = [float(cx), float(cy), 0.0]
 
-            # 3. 按照 current_task_index（即 YAML 任务链里的默认物理顺序）筛选出有现货的待执行任务 [1]
+            # 3. 按照 current_task_index（即 YAML 任务链里的默认物理顺序）筛选出有现货的待执行任务
             # 只要这个任务目标的类别被 YOLO 检测到了，就按其顺序放入任务入队列表，没必要凑齐所有目标！
             tasks_to_queue = []
             for task in uncompleted_tasks:
@@ -569,7 +657,7 @@ class PlanningCoordinatorNode(Node):
                     pick_position = target_slot_id + self.slot_cmd_offset
                     place_position = int(task.get('target_place', 5))
 
-                    # 注入后台队列并附带任务体，支持队列串行处理 [1]
+                    # 注入后台队列并附带任务体，支持队列串行处理
                     self.task_queue.put((pick_position, place_position, True, task))
                     self.get_logger().info(f"  -> 子任务 [{task_id}] (类别 {t_class_id}) 塞入队列: 槽 {pick_position} -> 仓 {place_position}")
 
@@ -587,16 +675,19 @@ class PlanningCoordinatorNode(Node):
                 self.current_task_status = "PENDING"
                 self.state = "PICKING"
 
-        # 发布带有象限以及调试标注的压缩图像
-        try:
-            _, encoded_img = cv2.imencode('.jpg', frame)
-            debug_msg = CompressedImage()
-            debug_msg.header = msg.header
-            debug_msg.format = "jpeg"
-            debug_msg.data = encoded_img.tobytes()
-            self.debug_image_pub.publish(debug_msg)
-        except Exception as e:
-            self.get_logger().error(f"发布调试标注图像失败: {e}")
+        # 发布带有象限以及调试标注的压缩图像 (增加 rclpy.ok() 判定，使退出时更优雅)
+        if rclpy.ok():
+            try:
+                _, encoded_img = cv2.imencode('.jpg', frame)
+                debug_msg = CompressedImage()
+                debug_msg.header = msg.header
+                debug_msg.format = "jpeg"
+                debug_msg.data = encoded_img.tobytes()
+                self.debug_image_pub.publish(debug_msg)
+            except Exception as e:
+                # 仅在上下文有效时记录错误，防止 ctrl+C 退出时打印多余的 traceback
+                if rclpy.ok():
+                    self.get_logger().error(f"发布调试标注图像失败: {e}")
 
 
 def main(args=None):

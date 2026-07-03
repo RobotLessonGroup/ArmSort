@@ -19,9 +19,9 @@ class ArmStatusNode(Node):
         self.manual_status = self.get_parameter('manual_status').get_parameter_value().bool_value
 
         self.arms_data = {}
-        # 1. 修正 "1" 为 "ONLINE" 保持与状态管理器一致，并新增 "5": "BUSY" 的支持
+        # 1. 修正 "1" 为 "AVAILABLE" 保持与状态管理器一致，并新增 "5": "BUSY" 的支持
         self.status_mapping = {
-            "1": "ONLINE", 
+            "1": "AVAILABLE", 
             "2": "OFFLINE", 
             "3": "MAINTENANCE", 
             "4": "RECOVERY",
@@ -65,7 +65,7 @@ class ArmStatusNode(Node):
         def patch_on_connect(client_obj, userdata, flags, rc):
             if rc == 0:
                 print(f"\n[系统通知] {arm_id} MQTT连接成功 (rc=0)")
-                mqtt_client.mqtt_conn_status = "ONLINE"
+                mqtt_client.mqtt_conn_status = "AVAILABLE"
             else:
                 print(f"\n[系统通知] {arm_id} MQTT连接失败 (rc={rc})")
                 mqtt_client.mqtt_conn_status = "OFFLINE"
@@ -77,7 +77,7 @@ class ArmStatusNode(Node):
             'mqtt': mqtt_client,
             'joint_pub': self.create_publisher(JointState, f'/{arm_id}/joint_states', 10),
             'status_pub': self.create_publisher(String, f'/{arm_id}/arm_status', 10),
-            'manual_state_val': "ONLINE",
+            'manual_state_val': "AVAILABLE",
             'joint_names': [f'joint_{i+1}' for i in range(6)]
         }
 
@@ -163,7 +163,7 @@ class ArmStatusNode(Node):
                 if choice.isdigit() and 1 <= int(choice) <= len(ids):
                     target = ids[int(choice)-1]
                     # 控制终端增加对 [5]BUSY 的支持
-                    print(f"设置 {target}: [1]ONLINE [2]OFFLINE [3]MAINTENANCE [4]RECOVERY [5]BUSY")
+                    print(f"设置 {target}: [1]AVAILABLE [2]OFFLINE [3]MAINTENANCE [4]RECOVERY [5]BUSY")
                     s_idx = input("输入状态数字 >> ").strip()
                     
                     if s_idx in self.status_mapping:
@@ -183,13 +183,13 @@ class ArmStatusNode(Node):
             js.name = data['joint_names']
             
             if self.manual_status:
-                # 兼容 "BUSY" 状态时的关节位置反馈（非 ONLINE 时设为 0.0）
-                if data['manual_state_val'] == "ONLINE":
+                # 兼容 "BUSY" 状态时的关节位置反馈（非 AVAILABLE 时设为 0.0）
+                if data['manual_state_val'] == "AVAILABLE":
                     js.position = [1.0] * 6
                 else:
                     js.position = [0.0] * 6
             else:
-                if data['mqtt'].mqtt_conn_status == "ONLINE":
+                if data['mqtt'].mqtt_conn_status == "AVAILABLE":
                     js.position = [1.0] * 6
                 else:
                     js.position = [0.0] * 6

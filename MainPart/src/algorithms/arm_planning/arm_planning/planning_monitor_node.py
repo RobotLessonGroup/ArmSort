@@ -15,7 +15,7 @@ class PlanningMonitorNode(Node):
         self.arm_statuses = {}
 
         self.status_translation = {
-            "ONLINE": "🟢 上线 [ONLINE]",
+            "AVAILABLE": "🟢 上线 [AVAILABLE]",
             "OFFLINE": "🔴 离线 [OFFLINE]",
             "MAINTENANCE": "🟡 检修 [MAINTENANCE]",
             "RECOVERY": "🔵 故障恢复 [RECOVERY]"
@@ -98,7 +98,7 @@ class PlanningMonitorNode(Node):
     def joint_callback(self, msg, arm_id):
         try:
             conn_flag = msg.position[0] if len(msg.position) > 0 else 0.0
-            is_connected = "ONLINE" if conn_flag == 1.0 else "OFFLINE"
+            is_connected = "AVAILABLE" if conn_flag == 1.0 else "OFFLINE"
             
             if arm_id in self.arm_statuses:
                 self.arm_statuses[arm_id]["connection"] = is_connected

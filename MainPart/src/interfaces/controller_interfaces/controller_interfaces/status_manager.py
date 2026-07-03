@@ -26,7 +26,7 @@ def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) ->
     
     :param node: 调用此函数的 ROS 2 节点实例（通常是 GUI 所在的客户端节点）
     :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
-    :param target_status: 目标状态代码 (如 '1'~'5') 或状态字符 (如 'ONLINE', 'BUSY')
+    :param target_status: 目标状态代码 (如 '1'~'5') 或状态字符 (如 'AVAILABLE', 'BUSY')
     :return: 发布成功返回 True，失败返回 False
     """
     if not node:
@@ -70,7 +70,7 @@ def get_arm_status(node: rclpy.node.Node, arm_id: str, timeout_sec: float = 1.0)
     :param node: 调用此函数的 ROS 2 节点实例
     :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
     :param timeout_sec: 服务响应超时时间（秒）
-    :return: 成功返回状态字符串（如 'ONLINE', 'BUSY'），失败或超时返回空字符串 ""
+    :return: 成功返回状态字符串（如 'AVAILABLE', 'BUSY'），失败或超时返回空字符串 ""
     """
     if not node:
         print("[StatusManager Error] 未提供有效的 ROS 2 节点实例。")
@@ -135,7 +135,7 @@ class StatusManager:
         
         # 定义标准的状态与代号映射关系（公开状态，供 GUI 生成对应交互组件）
         self.status_mapping = {
-            "1": "ONLINE",
+            "1": "AVAILABLE",
             "2": "OFFLINE",
             "3": "MAINTENANCE",
             "4": "RECOVERY"
@@ -175,7 +175,7 @@ class StatusManager:
         向指定机械臂发布状态变更控制消息。
         
         :param arm_id: 目标机械臂标识（例如 'Arm_A'）
-        :param status: 目标状态代码 (如 '1'~'5') 或状态字符 (如 'ONLINE', 'BUSY')
+        :param status: 目标状态代码 (如 '1'~'5') 或状态字符 (如 'AVAILABLE', 'BUSY')
         :return: 发布成功返回 True，失败返回 False
         """
         if not arm_id:
@@ -206,7 +206,7 @@ class StatusManager:
         
         :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
         :param timeout_sec: 服务响应超时时间（秒）
-        :return: 成功返回解析后的状态字符串（如 'ONLINE', 'BUSY'），失败返回空字符串 ""
+        :return: 成功返回解析后的状态字符串（如 'AVAILABLE', 'BUSY'），失败返回空字符串 ""
         """
         if not arm_id:
             self.node.get_logger().warn("StatusManager: 无效的机械臂 ID。")
