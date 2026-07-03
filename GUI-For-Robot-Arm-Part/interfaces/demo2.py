@@ -95,12 +95,12 @@ class ArmControlGUI(QWidget):
         control_layout.addWidget(info_label)
         
         btn_layout = QHBoxLayout()
-        self.btn_online = QPushButton("ONLINE (1)")
+        self.btn_AVAILABLE = QPushButton("AVAILABLE (1)")
         self.btn_offline = QPushButton("OFFLINE (2)")
         self.btn_maintain = QPushButton("MAINTENANCE (3)")
         self.btn_recovery = QPushButton("RECOVERY (4)")
         
-        btn_layout.addWidget(self.btn_online)
+        btn_layout.addWidget(self.btn_AVAILABLE)
         btn_layout.addWidget(self.btn_offline)
         btn_layout.addWidget(self.btn_maintain)
         btn_layout.addWidget(self.btn_recovery)
@@ -133,7 +133,7 @@ class ArmControlGUI(QWidget):
         self.setLayout(main_layout)
         
         # 3. 按钮点击事件
-        self.btn_online.clicked.connect(lambda: self.send_status("1"))
+        self.btn_AVAILABLE.clicked.connect(lambda: self.send_status("1"))
         self.btn_offline.clicked.connect(lambda: self.send_status("2"))
         self.btn_maintain.clicked.connect(lambda: self.send_status("3"))
         self.btn_recovery.clicked.connect(lambda: self.send_status("4"))
@@ -196,7 +196,7 @@ class ArmControlGUI(QWidget):
             self.status_label.setText(resolved_status)
             
             # 3. 根据状态设置对应的样式颜色
-            if resolved_status == "ONLINE":
+            if resolved_status == "AVAILABLE":
                 self.status_label.setStyleSheet("font-weight: bold; color: green; font-size: 14px;")
             elif resolved_status == "MAINTENANCE":
                 self.status_label.setStyleSheet("font-weight: bold; color: orange; font-size: 14px;")
