@@ -34,9 +34,18 @@ def generate_launch_description():
         output='screen'
     )
 
+    # 5. 统计节点
+    statistics_node = Node(
+        package='arm_driver',
+        executable='statistics_node',
+        name='statistics_node',
+        output='screen'
+    )
+
     return LaunchDescription([
         register_node,
         status_node,
         action_node,
-        video_node
+        video_node,
+        statistics_node
     ])

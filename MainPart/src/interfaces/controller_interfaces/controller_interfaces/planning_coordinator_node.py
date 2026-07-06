@@ -193,6 +193,18 @@ class PlanningCoordinatorNode(Node):
         self.get_logger().info(f"已动态绑定机械臂状态控制通道: /{self.arm_id}/arm_status_control")
         self.get_logger().info(f"已创建调试图像发布通道: /{self.arm_id}/annotated_image/compressed")
 
+        # =========================================================================
+        # 新增：主动订阅控制信号话题，使规划器能直接感知修改 arm_status_control 到 'Stop' 的事件
+        # =========================================================================
+        self.arm_status_control_sub = self.create_subscription(
+            String,
+            f'/{self.arm_id}/arm_status_control',
+            self.arm_status_control_callback,
+            10,
+            callback_group=self.callback_group
+        )
+        self.get_logger().info(f"已创建状态控制信号订阅接口: /{self.arm_id}/arm_status_control")
+
         # 12. 初始化统计服务客户端
         self.stat_client = self.create_client(
             AddClassCount,
@@ -229,6 +241,22 @@ class PlanningCoordinatorNode(Node):
                 last_log_time = now
             time.sleep(0.2)
 
+    def _clear_and_reset_coordinator(self):
+        """
+        安全复位逻辑：清空任务队列并重置协调器的状态机。
+        """
+        self.get_logger().warn("【联动复位】正在清空后台任务队列并重置规划器状态...")
+        while not self.task_queue.empty():
+            try:
+                self.task_queue.get_nowait()
+                self.task_queue.task_done()
+            except queue.Empty:
+                break
+        
+        self.active_running_task = None
+        self.current_task_status = "IDLE"
+        self.state = "IDLE"
+
     def arm_status_callback(self, msg):
         """
         更新机械臂实时状态信息的回调函数
@@ -243,6 +271,27 @@ class PlanningCoordinatorNode(Node):
             self.get_logger().info(
                 f"【状态订阅调试】收到状态更新: 从 '{old_status}' 变更为 '{status_received}'"
             )
+
+        # ----------------- 硬件急停联动安全逻辑 -----------------
+        if status_received.strip().upper() in ["STOP", "STOPPED", "ESTOP"]:
+            self._clear_and_reset_coordinator()
+
+    def arm_status_control_callback(self, msg):
+        """
+        直接监听控制通道指令，一旦收到 Stop 则触发急停和队列清空复位。
+        """
+        cmd_received = msg.data.strip()
+        cmd_upper = cmd_received.upper()
+
+        if cmd_upper in ["STOP", "ESTOP"]:
+            if not self.stop_mode:
+                self.stop_mode = True
+                self.get_logger().warn(f"【控制信号响应】检测到 arm_status_control 被变更为 '{cmd_received}'！进入 STOP 模式。")
+                self._clear_and_reset_coordinator()
+        elif cmd_upper in ["1", "AVAILABLE", "START", "RESUME", "ONLINE"]:
+            if self.stop_mode:
+                self.stop_mode = False
+                self.get_logger().info(f"【控制信号响应】检测到 arm_status_control 被恢复为 '{cmd_received}'！已退出 STOP 模式。")
 
     def call_add_class_count_sync(self, class_id, increment=1):
         """
@@ -358,6 +407,9 @@ class PlanningCoordinatorNode(Node):
             
             # ----------------- 步骤前延时 -----------------
             self.wait_if_stopped()
+            if self.active_running_task is None:
+                continue
+
             if is_visual_trigger:
                 self.get_logger().info(f"【队列处理】检测到视觉触发任务 [{task_dict.get('task_id')}]，延迟 2.0 秒以确保底层完全接收并解析坐标...")
                 time.sleep(2.0)
@@ -368,9 +420,13 @@ class PlanningCoordinatorNode(Node):
             # ----------------- 状态校验机制 -----------------
             # 在执行具体的抓取动作（第一步）前，检查机械臂当前的运行状态。
             last_log_time = 0.0
+            is_reset_break = False
             while rclpy.ok():
                 # 若中途触发了停止模式，挂起在此状态校验步骤
                 self.wait_if_stopped()
+                if self.active_running_task is None:
+                    is_reset_break = True
+                    break
 
                 with self.status_lock:
                     current_status = self.latest_arm_status.strip().upper()
@@ -387,8 +443,13 @@ class PlanningCoordinatorNode(Node):
                         last_log_time = now
                     time.sleep(0.1)
 
+            if is_reset_break or self.active_running_task is None:
+                continue
+
             # ----------------- 步骤 1：特定位置抓起 -----------------
             self.wait_if_stopped()
+            if self.active_running_task is None:
+                continue
             self.get_logger().info(f"【队列处理】第一步：执行抓取位置 {pick_pos}")
             success_pick = self.send_action_goal_sync(pick_pos)
             if not success_pick:
@@ -404,6 +465,8 @@ class PlanningCoordinatorNode(Node):
 
             # ----------------- 步骤 2：特定位置放置 -----------------
             self.wait_if_stopped()
+            if self.active_running_task is None:
+                continue
             self.get_logger().info(f"【队列处理】第二步：执行放置位置 {place_pos}")
             success_place = self.send_action_goal_sync(place_pos)
             if not success_place:
@@ -415,6 +478,8 @@ class PlanningCoordinatorNode(Node):
 
             # ----------------- 放置检验 -----------------
             self.wait_if_stopped()
+            if self.active_running_task is None:
+                continue
             if is_visual_trigger:
                 self.current_task_status = "VERIFYING"
                 self.get_logger().info("【队列处理】已触发放置校验，等待图像流进行自适应位置确认...")
@@ -426,8 +491,13 @@ class PlanningCoordinatorNode(Node):
                 start_time = time.time()
                 while self.current_task_status == "VERIFYING" and (time.time() - start_time) < 5.0:
                     self.wait_if_stopped()
+                    if self.active_running_task is None:
+                        break
                     time.sleep(0.1)
                 
+                if self.active_running_task is None:
+                    continue
+
                 if self.current_task_status == "VERIFYING":
                     self.get_logger().warn("【队列处理】放置校验超时（未能在 5.0 秒内获取到验证反馈），强制继续回位动作。")
                 else:
@@ -445,6 +515,8 @@ class PlanningCoordinatorNode(Node):
 
             # ----------------- 步骤 3：返回初始位置 -----------------
             self.wait_if_stopped()
+            if self.active_running_task is None:
+                continue
             self.get_logger().info(f"【队列处理】第三步：执行返回初始位置以移开机械臂 (CMD: {self.home_cmd_id})")
             success_home = self.send_action_goal_sync(self.home_cmd_id)
             if not success_home:
@@ -496,7 +568,8 @@ class PlanningCoordinatorNode(Node):
         raw_cmd_upper = raw_data.upper()
         if raw_cmd_upper == "STOP":
             self.stop_mode = True
-            self.get_logger().warn("【外部控制指令】收到 STOP 停止指令！规划器进入软件 STOP 模式，停止所有动作。")
+            self.get_logger().warn("【外部控制指令】收到 STOP 停止指令！规划器进入软件 STOP 模式。")
+            self._clear_and_reset_coordinator()
             return
         elif raw_cmd_upper in ["START", "RESUME"]:
             self.stop_mode = False
@@ -742,7 +815,7 @@ class PlanningCoordinatorNode(Node):
                 if c_id is not None:
                     interest_classes.add(int(c_id))
 
-            # 收集当前帧扫描到的所有目标位置和槽位
+            # 收集当前帧扫描到的所有目标位置 and 槽位
             grouped_detected = defaultdict(list)
 
             for idx, obj in enumerate(results):

@@ -61,6 +61,13 @@ def generate_launch_description():
         output='screen'
     )
 
+    planning_statistics_node = Node(
+        package='arm_planning',
+        executable='planning_statistics_node',
+        name='planning_statistics_node',
+        output='screen'
+    )
+
     return LaunchDescription([
         use_keyboard_arg,
         register_node,
@@ -68,5 +75,6 @@ def generate_launch_description():
         ping_node,
         control_node,
         video_node,
-        planning_coordinator_manager_node
+        planning_coordinator_manager_node,
+        planning_statistics_node
     ])

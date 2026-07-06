@@ -19,13 +19,17 @@ class ArmStatusNode(Node):
         self.manual_status = self.get_parameter('manual_status').get_parameter_value().bool_value
 
         self.arms_data = {}
-        # 1. 修正 "1" 为 "AVAILABLE" 保持与状态管理器一致，并新增 "5": "BUSY" 的支持
+        # 修正 "1" 为 "AVAILABLE" 保持与状态管理器一致
+        # 新增 "6", "Stop", "STOP" 对急停 Stop 状态的支持
         self.status_mapping = {
             "1": "AVAILABLE", 
             "2": "OFFLINE", 
             "3": "MAINTENANCE", 
             "4": "RECOVERY",
-            "5": "BUSY"
+            "5": "BUSY",
+            "6": "Stop",
+            "Stop": "Stop",
+            "STOP": "Stop"
         }
 
         # 获取配置并解析字典
@@ -106,11 +110,16 @@ class ArmStatusNode(Node):
         """
         input_val = msg.data.strip()
         
-        # 将接收到的代号映射为具体状态字符 (例如 "2" -> "OFFLINE", "5" -> "BUSY")
+        # 将接收到的代号映射为具体状态字符 (例如 "2" -> "OFFLINE", "5" -> "BUSY", "Stop" -> "Stop")
         target_status = self.status_mapping.get(input_val, input_val)
 
-        # 状态合法性校验
-        if target_status in self.status_mapping.values():
+        # 兼容不区分大小写的急停输入控制，直接格式化为标准的 "Stop"
+        if input_val.upper() in ["STOP", "ESTOP"]:
+            target_status = "Stop"
+
+        # 状态合法性校验 (包含对 "Stop" 字符的合法判断)
+        valid_statuses = set(self.status_mapping.values())
+        if target_status in valid_statuses:
             self.arms_data[arm_id]['manual_state_val'] = target_status
             self.get_logger().info(
                 f"[Topic 控制成功] 已将设备 {arm_id} 的手动状态更改为: {target_status}"
@@ -126,14 +135,17 @@ class ArmStatusNode(Node):
         """
         data = self.arms_data.get(arm_id)
         if data:
-            # 根据当前模式提取状态值
+            # 统一计算实际生效状态，保证服务反馈与话题内容一致
             if self.manual_status:
-                current_status = data['manual_state_val']
+                effective_status = data['manual_state_val']
             else:
-                current_status = data['mqtt'].mqtt_conn_status
+                if data['mqtt'].mqtt_conn_status == "OFFLINE":
+                    effective_status = "OFFLINE"
+                else:
+                    effective_status = data['manual_state_val']
             
             response.success = True
-            response.message = current_status  # 返回状态字符串，例如 "BUSY"
+            response.message = effective_status  # 返回状态字符串，例如 "BUSY" 或 "Stop"
         else:
             response.success = False
             response.message = f"未找到机械臂 {arm_id} 的状态数据。"
@@ -162,12 +174,15 @@ class ArmStatusNode(Node):
 
                 if choice.isdigit() and 1 <= int(choice) <= len(ids):
                     target = ids[int(choice)-1]
-                    # 控制终端增加对 [5]BUSY 的支持
-                    print(f"设置 {target}: [1]AVAILABLE [2]OFFLINE [3]MAINTENANCE [4]RECOVERY [5]BUSY")
+                    # 控制终端增加对 [5]BUSY 和 [6]STOP 的菜单支持
+                    print(f"设置 {target}: [1]AVAILABLE [2]OFFLINE [3]MAINTENANCE [4]RECOVERY [5]BUSY [6]STOP")
                     s_idx = input("输入状态数字 >> ").strip()
                     
-                    if s_idx in self.status_mapping:
-                        target_status = self.status_mapping[s_idx]
+                    if s_idx in self.status_mapping or s_idx.upper() in ["STOP", "ESTOP"]:
+                        if s_idx.upper() in ["STOP", "ESTOP"]:
+                            target_status = "Stop"
+                        else:
+                            target_status = self.status_mapping[s_idx]
                         self.arms_data[target]['manual_state_val'] = target_status
                         print(f"[系统通知] 修改成功，{target} 状态已变更为: {target_status}")
                     else:
@@ -178,30 +193,40 @@ class ArmStatusNode(Node):
 
     def timer_callback(self):
         for arm_id, data in self.arms_data.items():
+            # =========================================================================
+            # 1. 计算当前实际生效的状态值 (Effective Status)
+            # 统一手动调试模式与 MQTT 硬件模式的逻辑分支，防止非手动模式下忽略 Stop/BUSY 指令
+            # =========================================================================
+            if self.manual_status:
+                effective_status = data['manual_state_val']
+            else:
+                if data['mqtt'].mqtt_conn_status == "OFFLINE":
+                    effective_status = "OFFLINE"
+                else:
+                    # 如果硬件 MQTT 连接在线，则依据控制通道赋予的状态（如 Stop 或 BUSY）进行渲染
+                    effective_status = data['manual_state_val']
+
+            # =========================================================================
+            # 2. 关节数据发布
+            # 关节位置根据 effective_status 进行统一的兼容性输出
+            # =========================================================================
             js = JointState()
             js.header.stamp = self.get_clock().now().to_msg()
             js.name = data['joint_names']
             
-            if self.manual_status:
-                # 兼容 "BUSY" 状态时的关节位置反馈（非 AVAILABLE 时设为 0.0）
-                if data['manual_state_val'] == "AVAILABLE":
-                    js.position = [1.0] * 6
-                else:
-                    js.position = [0.0] * 6
+            if effective_status == "AVAILABLE":
+                js.position = [1.0] * 6
             else:
-                if data['mqtt'].mqtt_conn_status == "AVAILABLE":
-                    js.position = [1.0] * 6
-                else:
-                    js.position = [0.0] * 6
+                js.position = [0.0] * 6
             
             data['joint_pub'].publish(js)
 
+            # =========================================================================
+            # 3. 状态数据发布
+            # 将统一计算后的状态直接下发到话题中
+            # =========================================================================
             status_msg = String()
-            if self.manual_status:
-                status_msg.data = data['manual_state_val']
-            else:
-                status_msg.data = data['mqtt'].mqtt_conn_status
-            
+            status_msg.data = effective_status
             data['status_pub'].publish(status_msg)
 
     def destroy_node(self):

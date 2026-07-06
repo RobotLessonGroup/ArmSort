@@ -3,20 +3,20 @@
 
 此模块专为后续的 GUI 客户端设计，用于改变或查询指定机械臂的状态。
 GUI 应用只需导入本模块，并在对应的操作回调中调用相关函数，
-即可向指定的 '/{arm_id}/arm_status_control' Topic 发布新的状态数据，
+即可向指定的 '/{arm_id}/arm_status_control' Topic 发布新的状态数据（包含急停 Stop 指令），
 或者通过调用 '/{arm_id}/get_arm_status' Service 主动获取当前状态。
 """
 
 import rclpy
 from std_msgs.msg import String
-from std_srvs.srv import Trigger  # 新增：导入标准触发服务类型用于获取状态
+from std_srvs.srv import Trigger  # 导入标准触发服务类型用于获取状态
 from typing import Dict, List
 import time
 
 # 全局字典，用于缓存各个通道的发布者。
 # 避免频繁创建和销毁发布者（ROS 2 频繁重建发布者可能会导致前几条数据丢包）
 _publishers_cache: Dict[str, rclpy.publisher.Publisher] = {}
-_clients_cache: Dict[str, rclpy.client.Client] = {}  # 新增：全局客户端缓存
+_clients_cache: Dict[str, rclpy.client.Client] = {}  # 全局客户端缓存
 
 
 def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) -> bool:
@@ -26,7 +26,7 @@ def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) ->
     
     :param node: 调用此函数的 ROS 2 节点实例（通常是 GUI 所在的客户端节点）
     :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
-    :param target_status: 目标状态代码 (如 '1'~'5') 或状态字符 (如 'AVAILABLE', 'BUSY')
+    :param target_status: 目标状态代码 (如 '1'~'5')，状态字符 (如 'AVAILABLE', 'BUSY')，或 'Stop' (急停)
     :return: 发布成功返回 True，失败返回 False
     """
     if not node:
@@ -60,6 +60,17 @@ def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) ->
         return False
 
 
+def emergency_stop_arm(node: rclpy.node.Node, arm_id: str) -> bool:
+    """
+    【急停专用函数】向指定机械臂发布 'Stop' 急停控制消息（面向函数设计）。
+    
+    :param node: 调用此函数的 ROS 2 节点实例
+    :param arm_id: 目标机械臂 ID
+    :return: 急停指令发布成功返回 True，失败返回 False
+    """
+    return change_arm_status(node, arm_id, "Stop")
+
+
 def get_arm_status(node: rclpy.node.Node, arm_id: str, timeout_sec: float = 1.0) -> str:
     """
     获取单个设备状态的独立函数（面向函数设计）。
@@ -70,7 +81,7 @@ def get_arm_status(node: rclpy.node.Node, arm_id: str, timeout_sec: float = 1.0)
     :param node: 调用此函数的 ROS 2 节点实例
     :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
     :param timeout_sec: 服务响应超时时间（秒）
-    :return: 成功返回状态字符串（如 'AVAILABLE', 'BUSY'），失败或超时返回空字符串 ""
+    :return: 成功返回状态字符串（如 'AVAILABLE', 'BUSY', 'Stop'），失败或超时返回空字符串 ""
     """
     if not node:
         print("[StatusManager Error] 未提供有效的 ROS 2 节点实例。")
@@ -127,11 +138,11 @@ class StatusManager:
         """
         初始化状态管理器。
         
-        :param node: 关联的 ROS 2 节点实例。
+        :param node: 关联 of ROS 2 节点实例。
         """
         self.node = node
         self.publishers: Dict[str, rclpy.publisher.Publisher] = {}
-        self.clients: Dict[str, rclpy.client.Client] = {}  # 新增：实例级别的客户端缓存
+        self.clients: Dict[str, rclpy.client.Client] = {}  # 实例级别的客户端缓存
         
         # 定义标准的状态与代号映射关系（公开状态，供 GUI 生成对应交互组件）
         self.status_mapping = {
@@ -141,16 +152,17 @@ class StatusManager:
             "4": "RECOVERY"
         }
 
-        # 定义隐藏状态（不直接在 GUI 组件中公开，但系统依然支持底层调用与映射）
+        # 定义隐藏或特殊指令状态（不直接在 GUI 标准下拉菜单中公开）
         self._hidden_status_mapping = {
-            "5": "BUSY"
+            "5": "BUSY",
+            "Stop": "Stop"  # 额外记录急停状态映射
         }
 
     def get_valid_statuses(self, include_hidden: bool = False) -> List[str]:
         """
         获取合法的状态字符串列表。
         
-        :param include_hidden: 是否包含隐藏状态（例如 'BUSY'）。默认不包含。
+        :param include_hidden: 是否包含隐藏状态（例如 'BUSY', 'Stop'）。默认不包含。
         :return: 状态字符串列表。
         """
         statuses = list(self.status_mapping.values())
@@ -162,7 +174,7 @@ class StatusManager:
         """
         获取合法的状态代号列表。
         
-        :param include_hidden: 是否包含隐藏状态代号（例如 '5'）。默认不包含。
+        :param include_hidden: 是否包含隐藏状态代号（例如 '5', 'Stop'）。默认不包含。
         :return: 状态代号列表。
         """
         codes = list(self.status_mapping.keys())
@@ -175,7 +187,7 @@ class StatusManager:
         向指定机械臂发布状态变更控制消息。
         
         :param arm_id: 目标机械臂标识（例如 'Arm_A'）
-        :param status: 目标状态代码 (如 '1'~'5') 或状态字符 (如 'AVAILABLE', 'BUSY')
+        :param status: 目标状态代码 (如 '1'~'5')，状态字符 (如 'AVAILABLE', 'BUSY')，或 'Stop' (急停)
         :return: 发布成功返回 True，失败返回 False
         """
         if not arm_id:
@@ -200,13 +212,22 @@ class StatusManager:
             self.node.get_logger().error(f"StatusManager: 实例指令下发失败 {topic_name}: {e}")
             return False
 
+    def emergency_stop(self, arm_id: str) -> bool:
+        """
+        【急停专用方法】向指定机械臂发送急停 'Stop' 指令（面向对象设计）。
+        
+        :param arm_id: 目标机械臂 ID
+        :return: 指令下发成功返回 True，失败返回 False
+        """
+        return self.change_status(arm_id, "Stop")
+
     def get_status(self, arm_id: str, timeout_sec: float = 1.0) -> str:
         """
         主动获取指定机械臂的当前状态（同步调用设计，配合后台 spin 线程使用）。
         
         :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
         :param timeout_sec: 服务响应超时时间（秒）
-        :return: 成功返回解析后的状态字符串（如 'AVAILABLE', 'BUSY'），失败返回空字符串 ""
+        :return: 成功返回解析后的状态字符串（如 'AVAILABLE', 'BUSY', 'Stop'），失败返回空字符串 ""
         """
         if not arm_id:
             self.node.get_logger().warn("StatusManager: 无效的机械臂 ID。")
