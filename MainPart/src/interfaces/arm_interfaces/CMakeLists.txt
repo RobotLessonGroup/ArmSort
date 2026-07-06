@@ -17,6 +17,7 @@ find_package(rosidl_default_generators REQUIRED)
 # 指定要生成的 Action 文件
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/ArmCommand.action"
+  "srv/AddClassCount.srv"
 )
 
 if(BUILD_TESTING)

@@ -22,6 +22,9 @@ from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallb
 from arm_interfaces.action import ArmCommand 
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
+# 导入统计服务接口
+from arm_interfaces.srv import AddClassCount
+
 # =========================================================================
 # 动态添加家目录 ~/.smartarm/动态 Python 路径，确保可以从隐藏目录直接导入
 # =========================================================================
@@ -66,6 +69,7 @@ class PlanningCoordinatorNode(Node):
         self.current_task_status = "IDLE"  # 可选状态: "IDLE", "PENDING", "PICKING", "PLACING", "VERIFYING", "VERIFIED", "COMPLETED"
         self.active_place_position = None  # 记录当前执行任务的放置目的槽位号
         self.stop_mode = False             # 外部软件停止模式状态位
+        self.last_verification_success = False  # 放置检验结果标记值
         
         # 3. 动态任务队列状态跟踪变量
         self.completed_task_ids = set()    # 存储已完成的任务 ID 集合
@@ -189,6 +193,14 @@ class PlanningCoordinatorNode(Node):
         self.get_logger().info(f"已动态绑定机械臂状态控制通道: /{self.arm_id}/arm_status_control")
         self.get_logger().info(f"已创建调试图像发布通道: /{self.arm_id}/annotated_image/compressed")
 
+        # 12. 初始化统计服务客户端
+        self.stat_client = self.create_client(
+            AddClassCount,
+            f'/{self.arm_id}/add_class_count',
+            callback_group=self.callback_group
+        )
+        self.get_logger().info(f"已创建统计服务客户端，服务名称为: /{self.arm_id}/add_class_count")
+
         # 11. 开启后台队列工作线程
         self.worker_thread = threading.Thread(target=self._queue_worker, daemon=True)
         self.worker_thread.start()
@@ -231,6 +243,33 @@ class PlanningCoordinatorNode(Node):
             self.get_logger().info(
                 f"【状态订阅调试】收到状态更新: 从 '{old_status}' 变更为 '{status_received}'"
             )
+
+    def call_add_class_count_sync(self, class_id, increment=1):
+        """
+        同步调用服务更新累加计数（仅在后台工作线程中调用）
+        """
+        if not self.stat_client.wait_for_service(timeout_sec=2.0):
+            self.get_logger().warn("【统计客户端】未检测到统计服务上线，跳过计数累加。")
+            return False
+
+        req = AddClassCount.Request()
+        req.class_id = int(class_id)
+        req.increment = int(increment)
+
+        self.get_logger().info(f"【统计客户端】正在向服务发送请求，类别 ID: {class_id}，增量: {increment}...")
+        future = self.stat_client.call_async(req)
+
+        # 挂起当前工作线程，等待 Future 结果在主 Executor 线程中被处理
+        while rclpy.ok() and not future.done():
+            time.sleep(0.1)
+
+        try:
+            res = future.result()
+            self.get_logger().info(f"【统计客户端反馈】服务响应成功！类别 {class_id} 的最新全局累加值为: {res.current_count}")
+            return True
+        except Exception as e:
+            self.get_logger().error(f"【统计客户端失败】调用加算服务出现异常: {e}")
+            return False
 
     def send_action_goal_sync(self, cmd_id):
         """
@@ -380,6 +419,9 @@ class PlanningCoordinatorNode(Node):
                 self.current_task_status = "VERIFYING"
                 self.get_logger().info("【队列处理】已触发放置校验，等待图像流进行自适应位置确认...")
                 
+                # 在判定开始前先初始化验证结果为 False
+                self.last_verification_success = False
+
                 # 阻塞等待图像回调将状态置为 "VERIFIED"
                 start_time = time.time()
                 while self.current_task_status == "VERIFYING" and (time.time() - start_time) < 5.0:
@@ -390,6 +432,16 @@ class PlanningCoordinatorNode(Node):
                     self.get_logger().warn("【队列处理】放置校验超时（未能在 5.0 秒内获取到验证反馈），强制继续回位动作。")
                 else:
                     self.get_logger().info("【队列处理】自适应放置校验处理完成，继续执行回位。")
+                    
+                    # =========================================================================
+                    # 核心加算逻辑：如果图像检测结果证实已被放置，则通过 service 向统计节点发送数据 +1
+                    # =========================================================================
+                    if self.last_verification_success:
+                        t_class_id = task_dict.get('target_class_id')
+                        if t_class_id is not None:
+                            self.get_logger().info(f"【校验成功提报】已被放置检验确认！正在发送统计累加数据，类别 ID: {t_class_id}")
+                            # 同步调用统计加算接口，在后台线程中运行，不阻碍主图像事件流转
+                            self.call_add_class_count_sync(int(t_class_id), 1)
 
             # ----------------- 步骤 3：返回初始位置 -----------------
             self.wait_if_stopped()
@@ -611,8 +663,10 @@ class PlanningCoordinatorNode(Node):
                 if success:
                     self.counter += 1
                     self.get_logger().info(f"【放置状态】子任务 [{task_id}] 放置验证成功！当前总计数值: {self.counter}")
+                    self.last_verification_success = True  # 设置校验成功标志
                 else:
                     self.get_logger().warn(f"【放置状态】未在预期象限（象限 ID: {target_slot_id_val}）检测到放置好的物体，验证失败。")
+                    self.last_verification_success = False # 设置校验失败标志
 
                 self.current_task_status = "VERIFIED"
 

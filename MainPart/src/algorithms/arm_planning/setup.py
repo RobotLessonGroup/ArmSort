@@ -44,6 +44,9 @@ setup(
 
             # 7. 注册上层规划协调器管理器（多机共享显存 + 多机任务队列 + 多机状态监控）
             'planning_coordinator_manager = arm_planning.planning_coordinator_manager:main',
+
+            # 8. 统计模块
+            'planning_statistics_node = arm_planning.planning_statistics_node:main',
         ],
     },
 )
