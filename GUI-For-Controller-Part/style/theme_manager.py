@@ -2,10 +2,29 @@
 主题管理器
 - 支持 light（浅色日间）/ dark（暗色夜间）两种主题
 - 切换后实时应用到 QApplication
-- 通过文本标记持久化保存用户上次选择
+- 通过 ~/.smartarm/gui_config.yml 持久化保存
 """
 import os
+import yaml
 from PyQt5.QtWidgets import QApplication
+
+GUI_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".smartarm", "gui_config.yml")
+
+
+def _load_gui_config() -> dict:
+    if os.path.exists(GUI_CONFIG_PATH):
+        try:
+            with open(GUI_CONFIG_PATH, "r", encoding="utf-8") as f:
+                return yaml.safe_load(f) or {}
+        except Exception:
+            pass
+    return {}
+
+
+def _save_gui_config(cfg: dict):
+    os.makedirs(os.path.dirname(GUI_CONFIG_PATH), exist_ok=True)
+    with open(GUI_CONFIG_PATH, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, allow_unicode=True, default_flow_style=False)
 
 
 class ThemeManager:
@@ -14,7 +33,6 @@ class ThemeManager:
     THEME_DIR = os.path.dirname(os.path.abspath(__file__))
     DARK_FILE = os.path.join(THEME_DIR, "theme.qss")
     LIGHT_FILE = os.path.join(THEME_DIR, "light_theme.qss")
-    MARKER_FILE = os.path.join(THEME_DIR, ".theme_mode")
 
     @classmethod
     def load_stylesheet(cls, mode: str = "dark") -> str:
@@ -50,20 +68,12 @@ class ThemeManager:
     @classmethod
     def current_mode(cls) -> str:
         """读取当前/上次保存的主题模式"""
-        if os.path.exists(cls.MARKER_FILE):
-            try:
-                with open(cls.MARKER_FILE, "r", encoding="utf-8") as f:
-                    mode = f.read().strip().lower()
-                    if mode in ("light", "dark"):
-                        return mode
-            except Exception:
-                pass
-        return "dark"  # 默认暗色
+        cfg = _load_gui_config()
+        mode = cfg.get("theme", "dark")
+        return mode if mode in ("light", "dark") else "dark"
 
     @classmethod
     def _save_mode(cls, mode: str):
-        try:
-            with open(cls.MARKER_FILE, "w", encoding="utf-8") as f:
-                f.write(mode.lower())
-        except Exception as e:
-            print(f"[ThemeManager] 保存主题配置失败: {e}")
+        cfg = _load_gui_config()
+        cfg["theme"] = mode.lower()
+        _save_gui_config(cfg)

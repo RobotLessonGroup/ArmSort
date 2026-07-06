@@ -9,8 +9,9 @@ from typing import List, Dict, Any
 from .base_detector import BaseDetector
 
 # 复用 SDK 中已有的 YOLO 推理函数（保持行为与 demo5 一致）
-from ...YOLO.predict_single_image import load_model as _sdk_load_model
-from ...YOLO.predict_single_image import predict_single_image1 as _sdk_predict
+from interfaces.YOLO.predict_single_image import load_model as _sdk_load_model
+from interfaces.YOLO.predict_single_image import predict_single_image1 as _sdk_predict
+from interfaces.YOLO.labels import MODEL_LABELS
 
 
 class YOLODetector(BaseDetector):
@@ -45,3 +46,7 @@ class YOLODetector(BaseDetector):
     @property
     def name(self) -> str:
         return "YOLO ONNX"
+
+    @property
+    def class_names(self) -> list:
+        return MODEL_LABELS

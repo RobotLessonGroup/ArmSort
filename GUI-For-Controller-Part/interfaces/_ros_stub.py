@@ -59,21 +59,21 @@ class _StubClient:
         if self.service_name == "/get_registered_arms":
             resp.success = True
             resp.message = json.dumps({
-                "Arm_A_SN_001": {
-                    "name": "Arm_A", "ip": "192.0.2.101", "port": 8080,
-                    "model": "UR5e", "manufacturer": "Universal Robots",
-                    "production_date": "2023-06"
+                "6893c45864cf08a5": {
+                    "name": "Arm_A", "production_date": "2026-07-02",
+                    "types_of_robotic_arms": "6-DOF",
+                    "ip": "127.0.0.1", "port": 8080, "status": "online"
                 },
-                "Arm_B_SN_002": {
-                    "name": "Arm_B", "ip": "192.0.2.102", "port": 8081,
-                    "model": "Franka Emika Panda", "manufacturer": "Franka Emika",
-                    "production_date": "2023-09"
+                "a1b2c3d4e5f67890": {
+                    "name": "Arm_B", "production_date": "2026-06-15",
+                    "types_of_robotic_arms": "7-DOF",
+                    "ip": "127.0.0.1", "port": 8081, "status": "online"
                 },
-                "Arm_C_SN_003": {
-                    "name": "Arm_C", "ip": "192.0.2.103", "port": 8082,
-                    "model": "Kinova Gen3", "manufacturer": "Kinova",
-                    "production_date": "2024-01"
-                }
+                "f9e8d7c6b5a43210": {
+                    "name": "Arm_C", "production_date": "2026-05-20",
+                    "types_of_robotic_arms": "6-DOF",
+                    "ip": "127.0.0.1", "port": 8082, "status": "offline"
+                },
             })
         return _ImmediateFuture(resp)
 
@@ -143,9 +143,27 @@ def install_ros_stub():
     rclpy.executors.SingleThreadedExecutor = _SingleThreadedExecutor
     rclpy.node = types.ModuleType("rclpy.node")
     rclpy.node.Node = _Node
+    rclpy.qos = types.ModuleType("rclpy.qos")
+
+    # QoSProfile 桩
+    class _QoSProfile:
+        def __init__(self, depth=10, durability=None, reliability=None):
+            self.depth = depth
+            self.durability = durability
+            self.reliability = reliability
+
+    # DurabilityPolicy 桩（TRANSIENT_LOCAL 用于 /registered_arms_list）
+    class _DurabilityPolicy:
+        TRANSIENT_LOCAL = 1
+        VOLATILE = 0
+
+    rclpy.qos.QoSProfile = _QoSProfile
+    rclpy.qos.DurabilityPolicy = _DurabilityPolicy
+
     sys.modules["rclpy"] = rclpy
     sys.modules["rclpy.node"] = rclpy.node
     sys.modules["rclpy.executors"] = rclpy.executors
+    sys.modules["rclpy.qos"] = rclpy.qos
     rclpy._STUB_MARKER = True
 
     # ---- std_msgs.msg ----
@@ -179,35 +197,37 @@ def _inject_sdk_simulation():
     """
     给 interfaces.Communication 下的 SDK 接口函数注入模拟数据，
     让 GUI 在无 ROS 2 环境下也能展示动态内容。
-    """
-    try:
-        import interfaces.Communication.register_controller as reg
-    except Exception as e:
-        _log(f"无法导入 register_controller: {e}")
-        return
 
-    # 模拟设备注册表
+    每个子模块的注入相互独立，一个失败不影响其他。
+    """
+    # ---- 模拟设备注册表（格式对齐 /registered_arms_list 真实数据）----
+    # 真实数据格式: {"hex_sn": {"name": "...", "production_date": "...",
+    #   "types_of_robotic_arms": "...", "ip": "...", "port": ..., "status": "online"|"offline"}}
     _ARM_REGISTRY = {
-        "Arm_A_SN_001": {
-            "name": "Arm_A", "ip": "192.0.2.101", "port": 8080,
-            "model": "UR5e", "manufacturer": "Universal Robots",
-            "production_date": "2023-06"
+        "6893c45864cf08a5": {
+            "name": "Arm_A",
+            "production_date": "2026-07-02",
+            "types_of_robotic_arms": "6-DOF",
+            "ip": "127.0.0.1",
+            "port": 8080,
+            "status": "online",
         },
-        "Arm_B_SN_002": {
-            "name": "Arm_B", "ip": "192.0.2.102", "port": 8081,
-            "model": "Franka Emika Panda", "manufacturer": "Franka Emika",
-            "production_date": "2023-09"
+        "a1b2c3d4e5f67890": {
+            "name": "Arm_B",
+            "production_date": "2026-06-15",
+            "types_of_robotic_arms": "7-DOF",
+            "ip": "127.0.0.1",
+            "port": 8081,
+            "status": "online",
         },
-        "Arm_C_SN_003": {
-            "name": "Arm_C", "ip": "192.0.2.103", "port": 8082,
-            "model": "Kinova Gen3", "manufacturer": "Kinova",
-            "production_date": "2024-01"
-        }
-    }
-    _ONLINE_STATUS = {
-        "Arm_A": True,
-        "Arm_B": True,
-        "Arm_C": False,
+        "f9e8d7c6b5a43210": {
+            "name": "Arm_C",
+            "production_date": "2026-05-20",
+            "types_of_robotic_arms": "6-DOF",
+            "ip": "127.0.0.1",
+            "port": 8082,
+            "status": "offline",
+        },
     }
 
     def _get_sn(name_or_sn: str) -> str:
@@ -218,164 +238,275 @@ def _inject_sdk_simulation():
                 return sn
         return name_or_sn
 
-    def _registered_arms(timeout_sec: float = 2.0):
-        return _ARM_REGISTRY.copy()
+    # 在线状态字典（可动态变化，模拟上下线）
+    _ONLINE_STATUS = {
+        info["name"]: (info.get("status") == "online")
+        for info in _ARM_REGISTRY.values()
+    }
 
-    def _machine_details(name_or_sn: str):
-        sn = _get_sn(name_or_sn)
-        info = _ARM_REGISTRY.get(sn, {}).copy()
-        info["serial_number"] = sn
-        return info
+    # ============================================================
+    # 1. 注入 register_controller 模拟
+    # ============================================================
+    try:
+        import interfaces.Communication.register_controller as reg
 
-    def _machine_online(name_or_sn: str):
-        # 偶尔切换状态，制造动态感
-        if random.random() < 0.05:
-            for k in _ONLINE_STATUS:
+        def _registered_arms(timeout_sec: float = 2.0):
+            return _ARM_REGISTRY.copy()
+
+        def _machine_details(name_or_sn: str):
+            sn = _get_sn(name_or_sn)
+            info = _ARM_REGISTRY.get(sn, {}).copy()
+            info["serial_number"] = sn
+            return info
+
+        def _machine_online(name_or_sn: str):
+            # 优先检查 _ARM_REGISTRY 中的 status 字段
+            sn = _get_sn(name_or_sn)
+            info = _ARM_REGISTRY.get(sn, {})
+            if "status" in info:
+                return info["status"] == "online"
+            # 回退到 _ONLINE_STATUS
+            for k, v in _ONLINE_STATUS.items():
                 if k in name_or_sn or name_or_sn in k:
-                    _ONLINE_STATUS[k] = not _ONLINE_STATUS[k]
-        for k, v in _ONLINE_STATUS.items():
-            if k in name_or_sn or name_or_sn in k:
-                return v
-        return False
+                    return v
+            return False
 
-    reg.get_registered_arms = _registered_arms
-    reg.get_machine_details = _machine_details
-    reg.is_machine_online = _machine_online
+        reg.get_registered_arms = _registered_arms
+        reg.get_machine_details = _machine_details
+        reg.is_machine_online = _machine_online
 
-    # ---- 模拟视频流 ----
+        # ---- ArmsListController 模拟（订阅 /registered_arms_list 话题）----
+        class _SimArmsListController:
+            """模拟设备列表控制器：模拟 /registered_arms_list 话题推送"""
+
+            def __init__(self, callback_on_update=None):
+                self._callback = callback_on_update
+                self._running = True
+                self._arms = {sn: info.copy() for sn, info in _ARM_REGISTRY.items()}
+                self._thread = threading.Thread(target=self._update_loop, daemon=True)
+                self._thread.start()
+                _log("ArmsListController（模拟）启动，已缓存设备列表")
+                # 模拟 TRANSIENT_LOCAL：立即推送一次
+                if self._callback:
+                    self._callback(self._arms.copy())
+
+            def _update_loop(self):
+                while self._running:
+                    time.sleep(3.0)
+                    if not self._running:
+                        break
+                    # 同步 _ARM_REGISTRY 中的 status 到缓存
+                    for sn, info in _ARM_REGISTRY.items():
+                        if sn in self._arms:
+                            self._arms[sn]["status"] = info.get("status", "offline")
+                    if self._callback:
+                        self._callback(self._arms.copy())
+
+            def get_cached_arms(self):
+                return self._arms.copy()
+
+            def get_arm_names(self):
+                return [info.get("name", sn) for sn, info in self._arms.items()]
+
+            def get_arm_info(self, sn: str):
+                return self._arms.get(sn, {}).copy()
+
+            def is_online(self, sn: str):
+                return self._arms.get(sn, {}).get("status") == "online"
+
+            def destroy(self):
+                self._running = False
+                _log("ArmsListController（模拟）已销毁")
+
+        reg.ArmsListController = _SimArmsListController
+    except Exception as e:
+        _log(f"无法导入 register_controller: {e}")
+
+    # ============================================================
+    # 2. 注入 image_controller 模拟视频流
+    # ============================================================
     try:
         import interfaces.Communication.image_controller as img_ctrl
+
+        _FRAME_CACHE = {}
+        _FRAME_COUNTER = {}
+
+        def _generate_frame(arm_id: str):
+            w, h = 640, 480
+            bars = np.zeros((h, w, 3), dtype=np.uint8)
+            colors = [
+                (0, 217, 255), (31, 31, 46), (166, 227, 161),
+                (249, 226, 175), (243, 139, 168),
+            ]
+            bw = w // len(colors)
+            for i, c in enumerate(colors):
+                bars[:, i * bw:(i + 1) * bw] = c
+            cnt = _FRAME_COUNTER.get(arm_id, 0) + 1
+            _FRAME_COUNTER[arm_id] = cnt
+            offset = cnt % w
+            cv2.line(bars, (offset, 0), (offset, h), (255, 255, 255), 2)
+            cv2.putText(bars, f"Arm: {arm_id}", (20, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(bars, f"Mock Frame #{cnt}", (20, 80),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 220, 220), 1, cv2.LINE_AA)
+            return bars
+
+        def _latest_frame(arm_id: str, timeout_sec: float = 1.0):
+            frame = _generate_frame(arm_id)
+            _FRAME_CACHE[arm_id] = frame
+            return frame
+
+        img_ctrl.get_latest_frame = _latest_frame
+
+        original_shutdown = img_ctrl.shutdown_all_image_controllers
+        def _shutdown_all():
+            _log("shutdown_all_image_controllers 被调用（模拟环境无需清理线程）")
+            try:
+                original_shutdown()
+            except Exception:
+                pass
+        img_ctrl.shutdown_all_image_controllers = _shutdown_all
     except Exception as e:
         _log(f"无法导入 image_controller: {e}")
-        return
 
-    _FRAME_CACHE = {}
-    _FRAME_COUNTER = {}
-
-    def _generate_frame(arm_id: str):
-        """生成一个带文字和动态条纹的测试帧"""
-        w, h = 640, 480
-        # 背景：彩色竖条
-        bars = np.zeros((h, w, 3), dtype=np.uint8)
-        colors = [
-            (0, 217, 255),   # 青
-            (31, 31, 46),    # 深灰
-            (166, 227, 161), # 绿
-            (249, 226, 175), # 黄
-            (243, 139, 168), # 红
-        ]
-        bw = w // len(colors)
-        for i, c in enumerate(colors):
-            bars[:, i * bw:(i + 1) * bw] = c
-
-        # 叠加动态条纹
-        cnt = _FRAME_COUNTER.get(arm_id, 0) + 1
-        _FRAME_COUNTER[arm_id] = cnt
-        offset = cnt % w
-        cv2.line(bars, (offset, 0), (offset, h), (255, 255, 255), 2)
-
-        # OSD 文字
-        cv2.putText(bars, f"Arm: {arm_id}", (20, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
-        cv2.putText(bars, f"Mock Frame #{cnt}", (20, 80),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 220, 220), 1, cv2.LINE_AA)
-        return bars
-
-    def _latest_frame(arm_id: str, timeout_sec: float = 1.0):
-        frame = _generate_frame(arm_id)
-        _FRAME_CACHE[arm_id] = frame
-        return frame
-
-    # 覆盖全局函数（如果已有 ImageSubscriber 池则保留原行为）
-    img_ctrl.get_latest_frame = _latest_frame
-
-    # 模拟 shutdown 无需做太多事
-    original_shutdown = img_ctrl.shutdown_all_image_controllers
-
-    def _shutdown_all():
-        _log("shutdown_all_image_controllers 被调用（模拟环境无需清理线程）")
-        try:
-            original_shutdown()
-        except Exception:
-            pass
-
-    img_ctrl.shutdown_all_image_controllers = _shutdown_all
-
-    # ---- 模拟全局状态 ----
+    # ============================================================
+    # 3. 注入 status_controller 模拟全局状态
+    # ============================================================
     try:
         import interfaces.Communication.status_controller as st_ctrl
+
+        _SIM_STATUS = {}
+
+        def _make_status(online: bool):
+            return {
+                "connection": "ONLINE" if online else "OFFLINE",
+                "conn_flag": 1.0 if online else 0.0,
+                "arm_status": "🟢 在线运行" if online else "⚪ 已离线",
+            }
+
+        class _SimGlobalStatusController:
+            def __init__(self):
+                self._running = True
+                self._thread = threading.Thread(target=self._update_loop, daemon=True)
+                self._thread.start()
+                _log("GlobalStatusController（模拟）启动")
+
+            def _update_loop(self):
+                while self._running:
+                    for info in _ARM_REGISTRY.values():
+                        name = info.get("name", "")
+                        # 偶尔随机切换在线状态
+                        if random.random() < 0.02:
+                            current = info.get("status") == "online"
+                            info["status"] = "offline" if current else "online"
+                            _ONLINE_STATUS[name] = not current
+                        online = info.get("status") == "online"
+                        _ONLINE_STATUS[name] = online
+                        _SIM_STATUS[name] = _make_status(online)
+                    time.sleep(1.0)
+
+            def get_all_statuses(self):
+                if not _SIM_STATUS:
+                    for info in _ARM_REGISTRY.values():
+                        name = info.get("name", "")
+                        online = info.get("status") == "online"
+                        _ONLINE_STATUS[name] = online
+                        _SIM_STATUS[name] = _make_status(online)
+                return _SIM_STATUS.copy()
+
+            def get_arm_status(self, arm_id: str):
+                return _SIM_STATUS.get(arm_id, _make_status(False))
+
+            def is_arm_online(self, arm_id: str):
+                # 优先从 _ARM_REGISTRY status 字段判断
+                for info in _ARM_REGISTRY.values():
+                    if info.get("name") == arm_id:
+                        return info.get("status") == "online"
+                return _ONLINE_STATUS.get(arm_id, False)
+
+            def destroy(self):
+                self._running = False
+
+        st_ctrl.GlobalStatusController = _SimGlobalStatusController
     except Exception as e:
         _log(f"无法导入 status_controller: {e}")
-        return
 
-    _SIM_STATUS = {}
-
-    def _make_status(online: bool):
-        return {
-            "connection": "ONLINE" if online else "OFFLINE",
-            "conn_flag": 1.0 if online else 0.0,
-            "arm_status": "🟢 在线运行" if online else "⚪ 已离线",
-        }
-
-    class _SimGlobalStatusController:
-        def __init__(self):
-            self._running = True
-            self._thread = threading.Thread(target=self._update_loop, daemon=True)
-            self._thread.start()
-            _log("GlobalStatusController（模拟）启动")
-
-        def _update_loop(self):
-            while self._running:
-                now = time.time()
-                # 偶尔随机掉线/上线
-                for arm in ["Arm_A", "Arm_B", "Arm_C"]:
-                    if random.random() < 0.02:
-                        _ONLINE_STATUS[arm] = not _ONLINE_STATUS[arm]
-                    _SIM_STATUS[arm] = _make_status(_ONLINE_STATUS[arm])
-                time.sleep(1.0)
-
-        def get_all_statuses(self):
-            if not _SIM_STATUS:
-                for arm in ["Arm_A", "Arm_B", "Arm_C"]:
-                    _SIM_STATUS[arm] = _make_status(_ONLINE_STATUS[arm])
-            return _SIM_STATUS.copy()
-
-        def get_arm_status(self, arm_id: str):
-            return _SIM_STATUS.get(arm_id, _make_status(False))
-
-        def is_arm_online(self, arm_id: str):
-            return _ONLINE_STATUS.get(arm_id, False)
-
-        def destroy(self):
-            self._running = False
-
-    st_ctrl.GlobalStatusController = _SimGlobalStatusController
-
-    # ---- 模拟动作下发 ----
+    # ============================================================
+    # 4. 注入 action_controller 模拟动作下发
+    # ============================================================
     try:
         import interfaces.Communication.action_controller as act_ctrl
+
+        class _SimActionController:
+            def __init__(self):
+                _log("ActionController（模拟）初始化")
+
+            def send_command(self, command: str, robot_name: str = None):
+                target = robot_name or "default"
+                _log(f"[动作下发] {target} <- {command}")
+
+            def destroy(self):
+                _log("ActionController（模拟）已销毁")
+
+        act_ctrl.ActionController = _SimActionController
+
+        def _send_quick_command(command: str, robot_name: str = None):
+            target = robot_name or "default"
+            _log(f"[一次性动作] {target} <- {command}")
+
+        act_ctrl.send_quick_command = _send_quick_command
     except Exception as e:
         _log(f"无法导入 action_controller: {e}")
-        return
 
-    class _SimActionController:
-        def __init__(self):
-            _log("ActionController（模拟）初始化")
+    # ============================================================
+    # 5. 注入 gui_registration_controller 模拟 GUI 注册与心跳
+    # ============================================================
+    try:
+        import interfaces.Communication.gui_registration_controller as gui_reg
 
-        def send_command(self, command: str, robot_name: str = None):
-            target = robot_name or "default"
-            _log(f"[动作下发] {target} <- {command}")
+        class _SimGuiRegistrationController:
+            """模拟 GUI 注册控制器：在演示模式下输出心跳日志"""
 
-        def destroy(self):
-            _log("ActionController（模拟）已销毁")
+            def __init__(self, window_id: str = "main_gui_window",
+                         on_guide_received=None):
+                self.window_id = window_id
+                self.on_guide_received = on_guide_received
+                self._registered = False
+                self._heartbeat_count = 0
+                self._last_hb_time = time.time()
+                self._running = True
+                self._thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+                self._thread.start()
+                _log(f"GuiRegistrationController（模拟）初始化，window_id={window_id}")
+                self._registered = True
+                _log(f"[GUI注册] 窗口 [{window_id}] 已向注册中心发送注册报文")
 
-    act_ctrl.ActionController = _SimActionController
+            def _heartbeat_loop(self):
+                while self._running:
+                    time.sleep(2.5)
+                    if self._running:
+                        self._heartbeat_count += 1
+                        self._last_hb_time = time.time()
+                        _log(f"[GUI心跳 #{self._heartbeat_count}] 窗口 [{self.window_id}] 发送心跳报文")
 
-    def _send_quick_command(command: str, robot_name: str = None):
-        target = robot_name or "default"
-        _log(f"[一次性动作] {target} <- {command}")
+            def get_status(self) -> dict:
+                return {
+                    "ros_connected": True,
+                    "gui_registered": self._registered,
+                    "heartbeat_count": self._heartbeat_count,
+                    "last_heartbeat": self._last_hb_time,
+                    "guides_received": 0,
+                    "window_id": self.window_id,
+                }
 
-    act_ctrl.send_quick_command = _send_quick_command
+            def destroy(self):
+                self._running = False
+                _log(f"[GUI注销] 窗口 [{self.window_id}] 已发送注销报文")
+                _log("GuiRegistrationController（模拟）已销毁")
+
+        gui_reg.GuiRegistrationController = _SimGuiRegistrationController
+    except Exception as e:
+        _log(f"无法导入 gui_registration_controller: {e}")
 
 
 if __name__ == "__main__":

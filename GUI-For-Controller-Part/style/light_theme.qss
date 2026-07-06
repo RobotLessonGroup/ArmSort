@@ -95,6 +95,9 @@ QFrame#StatusCard[online="true"] {
 QFrame#StatusCard[online="false"] {
     border-left: 3px solid #cbd5e0;
 }
+QFrame#StatusCard[online="stopped"] {
+    border-left: 3px solid #e53e3e;
+}
 
 /* ---- 按钮 ---- */
 QPushButton {
@@ -371,6 +374,14 @@ QToolTip {
 }
 #OnlineDot[online="false"] {
     background-color: #cbd5e0;
+    border-radius: 6px;
+    min-width: 12px;
+    max-width: 12px;
+    min-height: 12px;
+    max-height: 12px;
+}
+#OnlineDot[online="stopped"] {
+    background-color: #e53e3e;
     border-radius: 6px;
     min-width: 12px;
     max-width: 12px;

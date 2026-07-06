@@ -11,10 +11,10 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QTimer
 
 # 调用 SDK 接口
-from ...Communication.action_controller import (
+from interfaces.Communication.action_controller import (
     ActionController, send_quick_command
 )
-from ..widgets.action_button import ActionButton
+from widgets.action_button import ActionButton
 
 
 class ControlPage(QWidget):

@@ -14,10 +14,10 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QTimer
 
 # 调用 SDK 接口
-from ...Communication.image_controller import get_latest_frame
+from interfaces.Communication.image_controller import get_latest_frame
 # 多态检测器
-from ..detectors.detector_factory import DetectorFactory
-from ..widgets.video_widget import VideoWidget
+from detectors.detector_factory import DetectorFactory
+from widgets.video_widget import VideoWidget
 
 
 class VisionPage(QWidget):
