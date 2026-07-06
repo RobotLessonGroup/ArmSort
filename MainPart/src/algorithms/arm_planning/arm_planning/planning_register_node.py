@@ -6,6 +6,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy  # 用于配置历史缓存�
 import json
 import os
 import yaml
+import copy
 
 class PlanningRegisterNode(Node):
     def __init__(self):
@@ -15,13 +16,13 @@ class PlanningRegisterNode(Node):
         # GUI 窗体当前是否活跃（由监控节点判定并通知）
         self.gui_active = False
 
-        # 1. 加载本地配置文件中预置的机械臂列表
+        # 1. 加载本地配置文件中预置的机械臂列表（键名为 Arm_A 等名称）
         self.configured_arms = self._load_configured_arms()
 
-        # 2. 注册表：键为唯一序列号 (serial_no)，值为机械臂属性字典
+        # 2. 注册表：统一使用机械臂名称 (name) 作为键值
         self.registered_arms = {}
-        for sn, arm_info in self.configured_arms.items():
-            self.registered_arms[sn] = arm_info
+        for name, arm_info in self.configured_arms.items():
+            self.registered_arms[name] = arm_info
 
         # 3. 订阅下位机发送的初始注册大包信息
         self.subscription = self.create_subscription(
@@ -81,7 +82,7 @@ class PlanningRegisterNode(Node):
 
     def _load_configured_arms(self):
         """
-        从 ~/.smartarm/arm_tasks.yml 加载预配置的机械臂信息
+        从 ~/.smartarm/arm_tasks.yml 加载预置的机械臂标识（即 YAML 顶级键名，如 Arm_A）
         """
         yaml_path = os.path.expanduser('~/.smartarm/arm_tasks.yml')
         configured_arms = {}
@@ -93,32 +94,75 @@ class PlanningRegisterNode(Node):
             with open(yaml_path, 'r', encoding='utf-8') as f:
                 config_data = yaml.safe_load(f)
             
-            def extract_arms_recursive(data):
-                found = {}
-                if isinstance(data, dict):
-                    if 'serial_no' in data and data['serial_no']:
-                        sn = str(data['serial_no'])
-                        found[sn] = {
-                            "name": data.get("name", f"configured_arm_{sn}"),
-                            "production_date": data.get("production_date"),
-                            "types_of_robotic_arms": data.get("types_of_robotic_arms"),
-                            "ip": data.get("ip"),
-                            "port": data.get("port"),
-                            "status": "offline"
-                        }
-                    for k, v in data.items():
-                        found.update(extract_arms_recursive(v))
-                elif isinstance(data, list):
-                    for item in data:
-                        found.update(extract_arms_recursive(item))
-                return found
-
-            configured_arms = extract_arms_recursive(config_data)
-            self.get_logger().info(f"成功预载入 {len(configured_arms)} 个机械臂配置。")
+            if isinstance(config_data, dict):
+                for arm_key in config_data.keys():
+                    # 过滤掉默认模板键 "arm_default"，其余顶级键均视为已配置机械臂的名称
+                    if arm_key == "arm_default":
+                        continue
+                    
+                    arm_name = str(arm_key)
+                    configured_arms[arm_name] = {
+                        "name": arm_name,
+                        "status": "offline"
+                    }
+                self.get_logger().info(f"成功载入 {len(configured_arms)} 个已配置机械臂: {list(configured_arms.keys())}")
+            else:
+                self.get_logger().warn(f"配置文件 {yaml_path} 格式异常，顶级结构应为 Dictionary。")
         except Exception as e:
             self.get_logger().error(f"解析配置文件 {yaml_path} 失败: {e}")
         
         return configured_arms
+
+    def _auto_register_arm(self, arm_id):
+        """
+        自动注册未配置的机械臂：直接将该机械臂写入 ~/.smartarm/arm_tasks.yml 配置文件中。
+        为了避免没有任务列表的问题，会自动拷贝 'arm_default' 模板，或者以此前已配置的其他机械臂（如 Arm_A）为模板进行拷贝。
+        """
+        yaml_path = os.path.expanduser('~/.smartarm/arm_tasks.yml')
+        try:
+            config_data = {}
+            if os.path.exists(yaml_path):
+                with open(yaml_path, 'r', encoding='utf-8') as f:
+                    config_data = yaml.safe_load(f) or {}
+            
+            if not isinstance(config_data, dict):
+                config_data = {}
+
+            # 如果已经存在该配置，则无需重复写入
+            if arm_id in config_data:
+                return True
+
+            # 1. 优先获取默认模板配置
+            default_template = config_data.get("arm_default")
+            
+            # 2. 如果没有 arm_default，寻找其他已经存在配置的机械臂（例如 Arm_A）作为模板拷贝，确保任务列表结构完整
+            if not default_template:
+                for k, v in config_data.items():
+                    if k != "arm_default" and isinstance(v, dict):
+                        default_template = v
+                        break
+            
+            # 3. 兜底，如果还是没有，则使用基础的空任务列表结构
+            if not default_template:
+                default_template = {
+                    "tasks": []
+                }
+
+            new_arm_config = copy.deepcopy(default_template)
+
+            # 将新机械臂写入配置
+            config_data[arm_id] = new_arm_config
+
+            # 确保目录存在并写入配置文件
+            os.makedirs(os.path.dirname(yaml_path), exist_ok=True)
+            with open(yaml_path, 'w', encoding='utf-8') as f:
+                yaml.safe_dump(config_data, f, allow_unicode=True, default_flow_style=False)
+            
+            self.get_logger().info(f"【💾 自动注册成功】: 已直接将新设备 [{arm_id}] 基于模板写入配置文件 {yaml_path}")
+            return True
+        except Exception as e:
+            self.get_logger().error(f"自动注册机械臂写入配置文件失败: {e}")
+            return False
 
     def publish_registered_arms_list(self):
         msg = String()
@@ -157,27 +201,57 @@ class PlanningRegisterNode(Node):
 
     def registration_callback(self, msg):
         """
-        处理下位机的上线注册请求
+        处理下位机的上线注册请求（完全基于 name 进行管理）
         """
         try:
             data = json.loads(msg.data)
-            serial_no = data.get("serial_no")
-            name = data.get("name", "unknown_arm")
+            name = data.get("name")
+            serial_no = data.get("serial_no", "unknown_sn")
             
-            if not serial_no:
+            # 如果没有名称，尝试退化使用序列号，确保不崩溃
+            arm_id = name if name else serial_no
+            if not arm_id:
                 return
 
-            is_new = serial_no not in self.registered_arms
-            is_offline = not is_new and self.registered_arms[serial_no].get("status") == "offline"
+            # 每次收到设备注册消息，都从 yml 重新动态加载配置
+            self.configured_arms = self._load_configured_arms()
+
+            # 匹配逻辑：直接看当前的 arm_id（即名称）是否在 YAML 的配置列表中
+            is_configured = arm_id in self.configured_arms
+
+            # 如果检测到属于未配置的机械臂，则直接进行自动注册并写入 yml
+            if not is_configured:
+                self.get_logger().info(f"【⚠️ 检测到未配置设备】: 名称={arm_id} 缺失于 yml，直接写入配置文件自动注册...")
+                if self._auto_register_arm(arm_id):
+                    # 重新加载配置，确保内存中的 configured_arms 保持最新
+                    self.configured_arms = self._load_configured_arms()
+                    is_configured = arm_id in self.configured_arms
+
+                # 如果 GUI 当前在线，仍旧往 GUI 发送一个引导/通知，保证 GUI 同步显示
+                if self.gui_active:
+                    gui_msg = String()
+                    gui_msg.data = json.dumps({
+                        "serial_no": serial_no,
+                        "name": arm_id,
+                        "production_date": data.get("production_date"),
+                        "types_of_robotic_arms": data.get("types_of_robotic_arms"),
+                        "ip": data.get("ip"),
+                        "port": data.get("port")
+                    })
+                    self.gui_register_pub.publish(gui_msg)
+
+            is_new = arm_id not in self.registered_arms
+            is_offline = not is_new and self.registered_arms[arm_id].get("status") == "offline"
 
             if is_new or is_offline:
-                action_str = "🆕 临时设备注册" if is_new else "🟢 预置设备激活"
+                action_str = "🟢 预置设备激活" if is_configured else "🆕 临时设备注册"
                 self.get_logger().info(
-                    f"【{action_str}】: 名称={name} | SN={serial_no} | 底层 IP={data.get('ip', 'N/A')}"
+                    f"【{action_str}】: 名称={arm_id} | SN={serial_no} | 底层 IP={data.get('ip', 'N/A')}"
                 )
                 
-                self.registered_arms[serial_no] = {
-                    "name": name,
+                self.registered_arms[arm_id] = {
+                    "name": arm_id,
+                    "serial_no": serial_no,
                     "production_date": data.get("production_date"),
                     "types_of_robotic_arms": data.get("types_of_robotic_arms"),
                     "ip": data.get("ip"),
@@ -192,31 +266,17 @@ class PlanningRegisterNode(Node):
                 
                 self.publish_registered_arms_list()
             else:
-                self.registered_arms[serial_no].update({
-                    "name": name,
-                    "production_date": data.get("production_date", self.registered_arms[serial_no].get("production_date")),
-                    "types_of_robotic_arms": data.get("types_of_robotic_arms", self.registered_arms[serial_no].get("types_of_robotic_arms")),
-                    "ip": data.get("ip", self.registered_arms[serial_no].get("ip")),
-                    "port": data.get("port", self.registered_arms[serial_no].get("port")),
+                self.registered_arms[arm_id].update({
+                    "serial_no": serial_no,
+                    "production_date": data.get("production_date", self.registered_arms[arm_id].get("production_date")),
+                    "types_of_robotic_arms": data.get("types_of_robotic_arms", self.registered_arms[arm_id].get("types_of_robotic_arms")),
+                    "ip": data.get("ip", self.registered_arms[arm_id].get("ip")),
+                    "port": data.get("port", self.registered_arms[arm_id].get("port")),
                     "status": "online"
                 })
 
-            # 检测是否属于未配置的机械臂。如果是，且当前 GUI 处于激活状态，则引导注册
-            if serial_no not in self.configured_arms:
-                if self.gui_active:
-                    self.get_logger().info(f"【⚠️ 检测到未配置设备】: SN={serial_no} 缺失于 yml，正在发送引导话题至 GUI...")
-                    gui_msg = String()
-                    gui_msg.data = json.dumps({
-                        "serial_no": serial_no,
-                        "name": name,
-                        "production_date": data.get("production_date"),
-                        "types_of_robotic_arms": data.get("types_of_robotic_arms"),
-                        "ip": data.get("ip"),
-                        "port": data.get("port")
-                    })
-                    self.gui_register_pub.publish(gui_msg)
-                else:
-                    self.get_logger().warn(f"【⚠️ 检测到未配置设备】: SN={serial_no} 缺失于 yml，由于当前没有打开的 GUI 窗口，已略过。")
+            if is_configured:
+                self.get_logger().info(f"【✓ 设备已在 yml 中配置】: 名称={arm_id} 匹配（或已自动注册）配置文件。")
 
         except json.JSONDecodeError:
             self.get_logger().error("解析注册报文 JSON 失败")
@@ -229,14 +289,24 @@ class PlanningRegisterNode(Node):
             data = json.loads(msg.data)
             serial_no = data.get("serial_no")
             name = data.get("name", "unknown")
+
+            self.configured_arms = self._load_configured_arms()
             
-            if serial_no in self.registered_arms:
-                if serial_no in self.configured_arms:
-                    self.get_logger().warn(f"【🟡 预置设备离线】: 机械臂 [{name}] (SN: {serial_no}) 离线，状态修改为 offline。")
-                    self.registered_arms[serial_no]["status"] = "offline"
+            # 优先使用 name 作为标识，如果下位机上报的离线消息里没有 name，则通过注册表反向查出 name
+            arm_id = name if name and name != "unknown" else None
+            if not arm_id and serial_no:
+                for k, v in self.registered_arms.items():
+                    if v.get("serial_no") == serial_no:
+                        arm_id = k
+                        break
+            
+            if arm_id and arm_id in self.registered_arms:
+                if arm_id in self.configured_arms:
+                    self.get_logger().warn(f"【🟡 预置设备离线】: 机械臂 [{arm_id}] 离线，状态修改为 offline。")
+                    self.registered_arms[arm_id]["status"] = "offline"
                 else:
-                    self.get_logger().warn(f"【🔴 临时设备离线】: 临时机械臂 [{name}] (SN: {serial_no}) 已被移除。")
-                    del self.registered_arms[serial_no]
+                    self.get_logger().warn(f"【🔴 临时设备离线】: 临时机械臂 [{arm_id}] 已被移除。")
+                    del self.registered_arms[arm_id]
                 
                 self.publish_registered_arms_list()
                 
