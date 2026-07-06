@@ -53,11 +53,20 @@ def generate_launch_description():
         output='screen'
     )
 
+    # 6. 规划协调器管理器节点
+    planning_coordinator_manager_node = Node(
+        package='arm_planning',
+        executable='planning_coordinator_manager',
+        name='planning_coordinator_manager',
+        output='screen'
+    )
+
     return LaunchDescription([
         use_keyboard_arg,
         register_node,
         monitor_node,
         ping_node,
         control_node,
-        video_node
+        video_node,
+        planning_coordinator_manager_node
     ])

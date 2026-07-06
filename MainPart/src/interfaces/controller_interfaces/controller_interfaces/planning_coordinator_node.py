@@ -12,6 +12,7 @@ from std_msgs.msg import String
 import threading  # 引入线程库，防止同步阻塞并提供线程锁
 import queue  # 引入队列库，管理并发指令
 import time
+from collections import defaultdict  # 引入分类和分组工具
 
 # ROS 2 Action、Executor 及并发回调组
 from rclpy.action import ActionClient
@@ -64,6 +65,7 @@ class PlanningCoordinatorNode(Node):
         self.task_queue = queue.Queue()
         self.current_task_status = "IDLE"  # 可选状态: "IDLE", "PENDING", "PICKING", "PLACING", "VERIFYING", "VERIFIED", "COMPLETED"
         self.active_place_position = None  # 记录当前执行任务的放置目的槽位号
+        self.stop_mode = False             # 外部软件停止模式状态位
         
         # 3. 动态任务队列状态跟踪变量
         self.completed_task_ids = set()    # 存储已完成的任务 ID 集合
@@ -96,6 +98,10 @@ class PlanningCoordinatorNode(Node):
         # 声明返回初始位置的动作指令参数，默认为 0 (对应 CMD_MAPPING 中的 "init")
         self.declare_parameter('home_cmd_id', 0)
         self.home_cmd_id = self.get_parameter('home_cmd_id').value
+
+        # 声明象限槽位优先级/权重参数，对应 slot_id [0, 1, 2, 3]（即 Slot 1, 2, 3, 4）
+        # 数值越小代表优先级越高，同一物品会优先抓取高优先级槽位中的物品
+        self.declare_parameter('slot_priority', [1, 2, 3, 4])
 
         if arm_id:
             self.arm_id = arm_id
@@ -176,7 +182,7 @@ class PlanningCoordinatorNode(Node):
         self.arm_status_control_pub = self.create_publisher(
             String, f'/{self.arm_id}/arm_status_control', 10
         )
-        # 用于发布绘制了 4 个象限和检测结果的调试图像发布者
+        # 用于发布绘制了 4 个象限和检测结果 of 调试图像发布者
         self.debug_image_pub = self.create_publisher(
             CompressedImage, f'/{self.arm_id}/annotated_image/compressed', 10
         )
@@ -188,6 +194,28 @@ class PlanningCoordinatorNode(Node):
         self.worker_thread.start()
 
         self.get_logger().info("PlanningCoordinatorNode 初始化完成。")
+
+    @property
+    def is_stopped(self):
+        """
+        统一判断系统当前是否应当处于 STOP 模式下。
+        包含：内部被软件指令设置了 stop_mode 或是外部硬件状态汇报为 STOP/STOPPED/ESTOP。
+        """
+        with self.status_lock:
+            status_upper = self.latest_arm_status.strip().upper()
+        return self.stop_mode or (status_upper in ["STOP", "STOPPED", "ESTOP"])
+
+    def wait_if_stopped(self):
+        """
+        辅助阻塞流：如果当前处于停止状态，挂起调用此方法的线程（直到状态恢复）。
+        """
+        last_log_time = 0.0
+        while rclpy.ok() and self.is_stopped:
+            now = time.time()
+            if now - last_log_time >= 3.0:
+                self.get_logger().warn("【流程挂起】当前规划器处于 STOP 状态/模式中，所有动作已挂起，正在等待恢复指令...")
+                last_log_time = now
+            time.sleep(0.2)
 
     def arm_status_callback(self, msg):
         """
@@ -206,8 +234,13 @@ class PlanningCoordinatorNode(Node):
 
     def send_action_goal_sync(self, cmd_id):
         """
-        同步发送 Action 运动目标（会挂起当前后台线程直到机械臂运动完成，不影响 ROS2 主流转）
+        同步发送 Action 运动目标（会挂起当前后台线程直到机械臂运动完成，不影响 ROS2 主主流转）
         """
+        # 在发送任何 Action 之前，如果处于停止状态，则予以拒绝
+        if self.is_stopped:
+            self.get_logger().warn(f"【动作控制拒绝】规划器当前处于 STOP 状态/模式，拒绝向底层发送动作指令码 {cmd_id}！")
+            return False
+
         event = threading.Event()
         success = False
 
@@ -253,7 +286,27 @@ class PlanningCoordinatorNode(Node):
         """
         后台动作消费者线程：处理队列中的串行抓放任务
         """
+        # =========================================================================
+        # 首次连接初始化：在工作线程启动时，优先向机械臂发送一次指令码 0 (初始化位置)
+        # =========================================================================
+        self.get_logger().info("【初始化】检测到机械臂首次连接，正在准备执行初始化动作 (指令码 0)...")
+        
+        # 启动挂起检查（如果启动时即为停止模式）
+        self.wait_if_stopped()
+
+        try:
+            success_pick = self.send_action_goal_sync(0)
+            if success_pick:
+                self.get_logger().info("【初始化】首次连接初始化动作 0 执行成功。")
+            else:
+                self.get_logger().warn("【初始化】首次连接初始化动作 0 执行未报告成功，请检查状态。")
+        except Exception as e:
+            self.get_logger().error(f"【初始化】首次连接执行指令码 0 出现异常: {e}")
+
         while rclpy.ok():
+            # 在提取任何新队列元素前，如果处于停止状态，线程直接挂起
+            self.wait_if_stopped()
+
             try:
                 # 阻塞式从队列中获取任务，超时设为 1 秒以便能够正确响应节点关闭
                 task_data = self.task_queue.get(timeout=1.0)
@@ -265,6 +318,7 @@ class PlanningCoordinatorNode(Node):
             self.active_running_task = task_dict
             
             # ----------------- 步骤前延时 -----------------
+            self.wait_if_stopped()
             if is_visual_trigger:
                 self.get_logger().info(f"【队列处理】检测到视觉触发任务 [{task_dict.get('task_id')}]，延迟 2.0 秒以确保底层完全接收并解析坐标...")
                 time.sleep(2.0)
@@ -274,14 +328,15 @@ class PlanningCoordinatorNode(Node):
 
             # ----------------- 状态校验机制 -----------------
             # 在执行具体的抓取动作（第一步）前，检查机械臂当前的运行状态。
-            # 允许在 AVAILABLE 或 BUSY 状态下运行抓取（因为任务一旦注入，规划器就会主动将状态切为 BUSY）。
-            # 如果是 OFFLINE、MAINTENANCE 或 RECOVERY 则挂起并等待。
             last_log_time = 0.0
             while rclpy.ok():
+                # 若中途触发了停止模式，挂起在此状态校验步骤
+                self.wait_if_stopped()
+
                 with self.status_lock:
                     current_status = self.latest_arm_status.strip().upper()
                 
-                if current_status in ["AVAILABLE", "BUSY"]:
+                if current_status in ["AVAILABLE", "BUSY"] and current_status not in ["STOP", "STOPPED", "ESTOP"]:
                     self.get_logger().info(f"【状态检查】机械臂状态确认: {current_status}。准备开始执行抓取动作。")
                     break
                 else:
@@ -294,6 +349,7 @@ class PlanningCoordinatorNode(Node):
                     time.sleep(0.1)
 
             # ----------------- 步骤 1：特定位置抓起 -----------------
+            self.wait_if_stopped()
             self.get_logger().info(f"【队列处理】第一步：执行抓取位置 {pick_pos}")
             success_pick = self.send_action_goal_sync(pick_pos)
             if not success_pick:
@@ -308,6 +364,7 @@ class PlanningCoordinatorNode(Node):
                 self.current_task_status = "PLACING"  # 告知状态机开始进入放置阶段
 
             # ----------------- 步骤 2：特定位置放置 -----------------
+            self.wait_if_stopped()
             self.get_logger().info(f"【队列处理】第二步：执行放置位置 {place_pos}")
             success_place = self.send_action_goal_sync(place_pos)
             if not success_place:
@@ -318,6 +375,7 @@ class PlanningCoordinatorNode(Node):
             time.sleep(3.0)
 
             # ----------------- 放置检验 -----------------
+            self.wait_if_stopped()
             if is_visual_trigger:
                 self.current_task_status = "VERIFYING"
                 self.get_logger().info("【队列处理】已触发放置校验，等待图像流进行自适应位置确认...")
@@ -325,6 +383,7 @@ class PlanningCoordinatorNode(Node):
                 # 阻塞等待图像回调将状态置为 "VERIFIED"
                 start_time = time.time()
                 while self.current_task_status == "VERIFYING" and (time.time() - start_time) < 5.0:
+                    self.wait_if_stopped()
                     time.sleep(0.1)
                 
                 if self.current_task_status == "VERIFYING":
@@ -333,6 +392,7 @@ class PlanningCoordinatorNode(Node):
                     self.get_logger().info("【队列处理】自适应放置校验处理完成，继续执行回位。")
 
             # ----------------- 步骤 3：返回初始位置 -----------------
+            self.wait_if_stopped()
             self.get_logger().info(f"【队列处理】第三步：执行返回初始位置以移开机械臂 (CMD: {self.home_cmd_id})")
             success_home = self.send_action_goal_sync(self.home_cmd_id)
             if not success_home:
@@ -342,8 +402,31 @@ class PlanningCoordinatorNode(Node):
             self.get_logger().info("【队列处理】第三步动作完成，等待以确保机械臂完全离开视野...")
             time.sleep(3.0)
 
+            # =========================================================================
+            # 核心修正：直接在工作线程中完成单个子任务的流程结算，重置各状态位。
+            # 这避开了工作线程已置空 active_running_task，而图像线程未接收到 COMPLETED 的竞态挂起。
+            # =========================================================================
             if is_visual_trigger:
-                self.current_task_status = "COMPLETED"
+                task_id = task_dict.get('task_id', 'unknown')
+                self.completed_task_ids.add(task_id)
+                self.get_logger().info(f"【任务完成】子任务 [{task_id}] 抓放、回位流程执行完毕，已记录。")
+                
+                self.current_task_status = "IDLE"
+                self.state = "IDLE"
+
+                # 任务结算完成，且物理状态无锁定时，将机械臂重新重置为 AVAILABLE（代号 "1"）
+                with self.status_lock:
+                    current_status = self.latest_arm_status.strip().upper()
+
+                if current_status == "BUSY":
+                    arm_status_msg = String()
+                    arm_status_msg.data = "1"
+                    self.arm_status_control_pub.publish(arm_status_msg)
+                    self.get_logger().info("【任务完成】当前处于 BUSY 状态，规划器已自动重置机械臂为 AVAILABLE。")
+                else:
+                    self.get_logger().warn(
+                        f"【任务完成】检测到当前机械臂处于非 BUSY 状态 (当前状态为: [{self.latest_arm_status}])，规划器放弃发布 AVAILABLE 重置信号，以防篡改安全锁定状态。"
+                    )
 
             self.get_logger().info(f"【队列处理】子任务 [{task_dict.get('task_id')}] 抓放、回位流程结束。")
             self.task_queue.task_done()
@@ -355,6 +438,17 @@ class PlanningCoordinatorNode(Node):
         """
         raw_data = msg.data.strip()
         if not raw_data:
+            return
+        
+        # 兼容 STOP 指令与恢复指令
+        raw_cmd_upper = raw_data.upper()
+        if raw_cmd_upper == "STOP":
+            self.stop_mode = True
+            self.get_logger().warn("【外部控制指令】收到 STOP 停止指令！规划器进入软件 STOP 模式，停止所有动作。")
+            return
+        elif raw_cmd_upper in ["START", "RESUME"]:
+            self.stop_mode = False
+            self.get_logger().info("【外部控制指令】收到启动/恢复指令！规划器退出软件 STOP 模式。")
             return
         
         try:
@@ -374,7 +468,7 @@ class PlanningCoordinatorNode(Node):
                 self.task_queue.put((pick_cmd, place_cmd, False, None))
                 self.get_logger().info(f"【外部指令入队】成功添加任务 -> 抓取: {pick_cmd}, 放置: {place_cmd}")
             else:
-                self.get_logger().warn(f"【外部指令忽略】格式错误: '{raw_data}'，期望格式为: '抓取位 放置位'")
+                self.get_logger().warn(f"【外部指令忽略】格式错误: '{raw_data}'，期望格式为: '抓取位 放置位' 或单独的 'STOP'/'START'")
         except Exception as e:
             self.get_logger().error(f"【外部指令解析失败】: {e}")
 
@@ -442,10 +536,31 @@ class PlanningCoordinatorNode(Node):
         cv2.putText(frame, "Slot 3 (BL)", (20, div_y + 40), font, font_scale, color, thickness, cv2.LINE_AA)
         cv2.putText(frame, "Slot 4 (BR)", (div_x + 20, div_y + 40), font, font_scale, color, thickness, cv2.LINE_AA)
 
-        # 定期发布系统状态
+        # 定期发布 system 状态
         status_msg = String()
         status_msg.data = f"State: {self.state}, Counter: {self.counter}, QueueSize: {self.task_queue.qsize()}"
         self.status_pub.publish(status_msg)
+
+        # =========================================================================
+        # 拦截：如果系统处于 STOP 状态或模式，跳过所有状态流转与 YOLO 扫描
+        # =========================================================================
+        if self.is_stopped:
+            if self._frame_count % 60 == 0:
+                self.get_logger().warn("【状态监控】规划器处于 STOP 状态/模式下，已拦截所有视觉扫描及状态机切换流程。")
+            
+            # 依然向外发布带十字辅助线的标注图像以用于可视化调试
+            if rclpy.ok():
+                try:
+                    _, encoded_img = cv2.imencode('.jpg', frame)
+                    debug_msg = CompressedImage()
+                    debug_msg.header = msg.header
+                    debug_msg.format = "jpeg"
+                    debug_msg.data = encoded_img.tobytes()
+                    self.debug_image_pub.publish(debug_msg)
+                except Exception as e:
+                    if rclpy.ok():
+                        self.get_logger().error(f"发布调试标注图像失败: {e}")
+            return
 
         # ------------------ 自动化调度状态机 ------------------
         # 获取当前正在队列中执行的任务体数据
@@ -501,51 +616,31 @@ class PlanningCoordinatorNode(Node):
 
                 self.current_task_status = "VERIFIED"
 
-            elif self.current_task_status == "COMPLETED":
-                # 单个子任务在队列中执行完成，将其记为已完成
-                self.completed_task_ids.add(task_id)
-                self.get_logger().info(f"【任务完成】子任务 [{task_id}] 的三步抓放流程执行完毕，已记录。")
-                
-                # 重置内部工作状态，准备交由下一帧的 IDLE 逻辑检查队列状态
-                self.current_task_status = "IDLE"
-                self.state = "IDLE"
-
-                # =========================================================================
-                # 核心安全性修正：
-                # 只有当机械臂当前状态确实为 BUSY 时，才允许通过发布重置信号 "1" 将其切回 AVAILABLE。
-                # 如果用户在任务执行期间，手动将状态切为了 MAINTENANCE、OFFLINE、RECOVERY，
-                # 规划器绝对不能主动用 "1" (ONLINE) 强制覆盖和篡改它！这保障了底层锁定的安全性。
-                # =========================================================================
-                with self.status_lock:
-                    current_status = self.latest_arm_status.strip().upper()
-
-                if current_status == "BUSY":
-                    arm_status_msg = String()
-                    arm_status_msg.data = "1"
-                    self.arm_status_control_pub.publish(arm_status_msg)
-                    self.get_logger().info("【任务完成】当前处于 BUSY 状态，规划器已自动重置机械臂为 AVAILABLE。")
-                else:
-                    self.get_logger().warn(
-                        f"【任务完成】检测到当前机械臂处于非 BUSY 状态 (当前状态为: [{self.latest_arm_status}])，规划器放弃发布 AVAILABLE 重置信号，以防篡改安全锁定状态。"
-                    )
-
         else:
             # ----------------- 空闲监控阶段：扫描分类区并决定塞入队列 -----------------
             if self.state != "IDLE":
                 self.state = "IDLE"
 
             # =========================================================================
-            # 新增保护逻辑：仅在机械臂状态为 AVAILABLE 时，才允许启动新一轮的目标扫描与任务注入。
-            # 这能防止当处于 MAINTENANCE、OFFLINE、RECOVERY 或 BUSY 状态时，视觉算法
-            # 误触发新任务并强制将状态覆盖为 BUSY（代号 "5"）。
+            # 核心机制：
+            # 只要规划器自身处于非空闲的任务执行状态（如 PENDING, PICKING, PLACING, VERIFYING），
+            # 就直接跳过新一轮的扫描与任务注入，防止多帧并发导致同一个任务被重复塞入队列。
+            # =========================================================================
+            if self.current_task_status != "IDLE":
+                return
+
+            # =========================================================================
+            # 安全保护逻辑：
+            # 只有当机械臂处于 OFFLINE, MAINTENANCE, RECOVERY 等真正的离线锁定状态下，
+            # 才会因物理不安全而跳过扫描。在普通的 AVAILABLE 或 BUSY 下，规划器都允许扫描。
             # =========================================================================
             with self.status_lock:
                 current_arm_status = self.latest_arm_status.strip().upper()
 
-            if current_arm_status != "AVAILABLE":
+            if current_arm_status in ["OFFLINE", "MAINTENANCE", "RECOVERY"]:
                 if self._frame_count % 60 == 0:
                     self.get_logger().info(
-                        f"【扫描控制】机械臂状态当前为 [{self.latest_arm_status}]，暂不符合执行条件 (需为 AVAILABLE)，跳过任务扫描。"
+                        f"【扫描控制】机械臂处于锁定状态 [{self.latest_arm_status}]，跳过任务扫描。"
                     )
                 return
 
@@ -568,26 +663,33 @@ class PlanningCoordinatorNode(Node):
             # 筛选出当前还未被执行的子任务
             uncompleted_tasks = [t for t in tasks if t.get('task_id') not in self.completed_task_ids]
 
+            # =========================================================================
+            # 修正：支持任务链自动循环重复（“任务是可重复的”）
+            # 当配置文件中的所有抓放任务已全部顺序执行完毕时，自动重置已完成集合，准备开始下一轮循环。
+            # =========================================================================
             if not uncompleted_tasks:
-                if self._frame_count % 60 == 0:
-                    self.get_logger().info(f"【任务监控】所有指定的 {len(tasks)} 个任务已全部顺序执行完成。")
-                return
+                self.get_logger().info(
+                    f"【任务重置】所有指定的 {len(tasks)} 个任务已全部顺序执行完成。规划器已自动重置任务链，准备开启下一轮循环..."
+                )
+                self.completed_task_ids.clear()
+                # 重新载入完整的任务，使当前图像帧可以立即进行扫描和任务配对
+                uncompleted_tasks = [t for t in tasks]
 
-            # 1. 扫描分类区的所有任务目标并记录下来 (一帧扫描即可，不漏过任何现有的目标)
+            # 1. 扫描分类区的所有任务目标并记录下来
             with self.model_lock:
                 results = predict_single_image1(
                     cv_image, self.model, min_area=min_area_val, conf_threshold=conf_thresh_val
                 )
 
-            # 整理出未完成任务内感兴趣的所有目标类别
-            interest_classes = {}
+            # 整理出所有感兴趣的未完成任务类别
+            interest_classes = set()
             for t in uncompleted_tasks:
                 c_id = t.get('target_class_id')
                 if c_id is not None:
-                    interest_classes[int(c_id)] = t
+                    interest_classes.add(int(c_id))
 
-            # 记录当前帧扫描到的所有目标位置和槽位，格式为 {class_id: {center: (cx, cy), slot_id: slot_id}}
-            detected_targets = {}
+            # 收集当前帧扫描到的所有目标位置和槽位
+            grouped_detected = defaultdict(list)
 
             for idx, obj in enumerate(results):
                 center = obj['center']
@@ -604,44 +706,58 @@ class PlanningCoordinatorNode(Node):
                 else:
                     slot_id = 3  # BR -> Slot 4
 
-                # 如果检测到的物体类别属于未完成的目标，记录下来
                 if detected_class_id in interest_classes:
-                    detected_targets[detected_class_id] = {
+                    grouped_detected[detected_class_id].append({
                         'center': (cx, cy),
                         'slot_id': slot_id
-                    }
-                    if self._frame_count % 30 == 0:
-                        self.get_logger().info(
-                            f"【扫描记录】检测到潜在任务目标: 类别 {detected_class_id} 处于槽位 {slot_id + 1}，坐标: ({cx:.1f}, {cy:.1f})"
-                        )
+                    })
 
-            # 2. 将扫描到的所有匹配坐标，批量写入/注入 to tasks 列表中
-            for task in tasks:
-                t_class_id = task.get('target_class_id')
-                if t_class_id is not None:
-                    t_class_id = int(t_class_id)
-                    if t_class_id in detected_targets:
-                        cx, cy = detected_targets[t_class_id]['center']
-                        task['position'] = [float(cx), float(cy), 0.0]
+            # =========================================================================
+            # 相同物体时的象限优先级排序：
+            # 对于同一个类别的多个检测到的物体，按照其所在槽位的优先级（权重）进行排序
+            # 优先级数值（权重）越小，排得越靠前（例如 Slot 1 优于 Slot 2 优于 Slot 3 ...）
+            # =========================================================================
+            slot_priorities = self.get_parameter('slot_priority').value
+            for c_id in grouped_detected:
+                grouped_detected[c_id].sort(key=lambda x: slot_priorities[x['slot_id']])
 
-            # 3. 按照 current_task_index（即 YAML 任务链里的默认物理顺序）筛选出有现货的待执行任务
-            # 只要这个任务目标的类别被 YOLO 检测到了，就按其顺序放入任务入队列表，没必要凑齐所有目标！
+            # =========================================================================
+            # 2. 依次遍历未完成任务列表，将检测到的现货进行配对
+            # 由于按 uncompleted_tasks 的顺序遍历（其本身就是 arm_task.yml 列表的优先级），
+            # 故任务注入时的首要优先级完全是由 arm_task.yml 决定的，而无需做全局槽位重排。
+            # 如果出现相同物体，则更先执行的任务会配对前面已经排好序的（高优先级象限）物体，完美兼顾两条规则！
+            # =========================================================================
+            class_ptr = defaultdict(int)
             tasks_to_queue = []
+
             for task in uncompleted_tasks:
                 t_class_id = task.get('target_class_id')
                 if t_class_id is not None:
                     t_class_id = int(t_class_id)
-                    if t_class_id in detected_targets:
-                        tasks_to_queue.append(task)
+                    
+                    if t_class_id in grouped_detected:
+                        ptr = class_ptr[t_class_id]
+                        detected_list = grouped_detected[t_class_id]
+                        
+                        # 如果还有符合当前类别的空闲现货，将其配对到此任务
+                        if ptr < len(detected_list):
+                            target_info = detected_list[ptr]
+                            cx, cy = target_info['center']
+                            
+                            task['position'] = [float(cx), float(cy), 0.0]
+                            task['_temp_target_info'] = target_info  # 绑定临时的匹配信息
+                            tasks_to_queue.append(task)
+                            
+                            class_ptr[t_class_id] += 1  # 指针后移，该现货已被消费
 
-            # 4. 如果发现了可执行的任务，一次性按顺序全部推入后台执行队列，实现“一次检测，直接流转”
+            # 如果发现了可执行的任务，一次性按顺序全部推入后台执行队列
             if tasks_to_queue:
                 self.get_logger().info(f"【队列注入】本次检测共发现 {len(tasks_to_queue)} 个可执行任务，正在有序加入队列...")
 
                 for task in tasks_to_queue:
                     task_id = task.get('task_id')
                     t_class_id = int(task.get('target_class_id'))
-                    target_info = detected_targets[t_class_id]
+                    target_info = task['_temp_target_info']
                     cx, cy = target_info['center']
                     target_slot_id = target_info['slot_id']
 
