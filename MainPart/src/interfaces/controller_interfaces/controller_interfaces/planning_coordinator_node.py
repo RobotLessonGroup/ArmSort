@@ -324,7 +324,6 @@ class PlanningCoordinatorNode(Node):
         """
         同步发送 Action 运动目标（会挂起当前后台线程直到机械臂运动完成，不影响 ROS2 主主流转）
         """
-        # 在发送任何 Action 之前，如果处于停止状态，则予以拒绝
         if self.is_stopped:
             self.get_logger().warn(f"【动作控制拒绝】规划器当前处于 STOP 状态/模式，拒绝向底层发送动作指令码 {cmd_id}！")
             return False
@@ -334,14 +333,18 @@ class PlanningCoordinatorNode(Node):
 
         def goal_response_callback(future):
             nonlocal success
-            goal_handle = future.result()
-            if not goal_handle.accepted:
-                self.get_logger().warn(f"[{self.arm_id}] 任务目标被服务端拒绝！")
-                event.set()
-                return
-            self.get_logger().info(f"[{self.arm_id}] 任务目标已被接受，正在执行...")
-            get_result_future = goal_handle.get_result_async()
-            get_result_future.add_done_callback(get_result_callback)
+            try:
+                goal_handle = future.result()
+                if not goal_handle.accepted:
+                    self.get_logger().warn(f"[{self.arm_id}] 任务目标被服务端拒绝！")
+                    event.set()
+                    return
+                self.get_logger().info(f"[{self.arm_id}] 任务目标已被接受，正在执行...")
+                get_result_future = goal_handle.get_result_async()
+                get_result_future.add_done_callback(get_result_callback)
+            except Exception as e:
+                self.get_logger().error(f"[{self.arm_id}] 请求动作目标时发生异常（服务端掉线或拒绝）: {e}")
+                event.set()  # 必须释放，防止工作线程永久死锁
 
         def get_result_callback(future):
             nonlocal success
@@ -351,7 +354,8 @@ class PlanningCoordinatorNode(Node):
                 self.get_logger().info(f"[{self.arm_id} 执行结束] 结果: {success}, 错误码: {result.error_code}")
             except Exception as e:
                 self.get_logger().error(f"[{self.arm_id}] 获取 Action 执行结果失败: {e}")
-            event.set()
+            finally:
+                event.set()  # 必须释放锁
 
         # 构造并填充 Action Goal
         goal_msg = ArmCommand.Goal()
@@ -401,160 +405,159 @@ class PlanningCoordinatorNode(Node):
             except queue.Empty:
                 continue
 
-            # 解包：增加传入任务本身的字典数据，使工作线程在流转时明确感知当前操作的具体任务属性
-            pick_pos, place_pos, is_visual_trigger, task_dict = task_data
-            self.active_running_task = task_dict
-            
-            # ----------------- 步骤前延时 -----------------
-            self.wait_if_stopped()
-            if self.active_running_task is None:
-                continue
-
-            if is_visual_trigger:
-                self.get_logger().info(f"【队列处理】检测到视觉触发任务 [{task_dict.get('task_id')}]，延迟 2.0 秒以确保底层完全接收并解析坐标...")
-                time.sleep(2.0)
-                self.current_task_status = "PICKING"  # 进入拾取动作阶段
-
-            self.get_logger().info(f"【队列处理】开始执行：抓取位 {pick_pos} -> 放置位 {place_pos}")
-
-            # ----------------- 状态校验机制 -----------------
-            # 在执行具体的抓取动作（第一步）前，检查机械臂当前的运行状态。
-            last_log_time = 0.0
-            is_reset_break = False
-            while rclpy.ok():
-                # 若中途触发了停止模式，挂起在此状态校验步骤
+            try:
+                # 解包：增加传入任务本身的字典数据，使工作线程在流转时明确感知当前操作的具体任务属性
+                pick_pos, place_pos, is_visual_trigger, task_dict = task_data
+                self.active_running_task = task_dict
+                
+                # ----------------- 步骤前延时 -----------------
                 self.wait_if_stopped()
-                if self.active_running_task is None:
-                    is_reset_break = True
-                    break
-
-                with self.status_lock:
-                    current_status = self.latest_arm_status.strip().upper()
-                
-                if current_status in ["AVAILABLE", "BUSY"] and current_status not in ["STOP", "STOPPED", "ESTOP"]:
-                    self.get_logger().info(f"【状态检查】机械臂状态确认: {current_status}。准备开始执行抓取动作。")
-                    break
-                else:
-                    now = time.time()
-                    if now - last_log_time >= 3.0:
-                        self.get_logger().warn(
-                            f"【状态检查阻断】当前机械臂状态为 [{current_status}] (不符合可执行条件 AVAILABLE 和 BUSY)，挂起抓取动作。等待中..."
-                        )
-                        last_log_time = now
-                    time.sleep(0.1)
-
-            if is_reset_break or self.active_running_task is None:
-                continue
-
-            # ----------------- 步骤 1：特定位置抓起 -----------------
-            self.wait_if_stopped()
-            if self.active_running_task is None:
-                continue
-            self.get_logger().info(f"【队列处理】第一步：执行抓取位置 {pick_pos}")
-            success_pick = self.send_action_goal_sync(pick_pos)
-            if not success_pick:
-                self.get_logger().warn(f"【队列处理】第一步抓取执行未报告成功，仍将等待并继续下一步动作。")
-
-            # 抓完后原地等待 3 秒
-            self.get_logger().info("【队列处理】第一步动作完成，等待...")
-            time.sleep(3.0)
-
-            # 第一阶段拾取完成，准备转换状态进行第二阶段放置
-            if is_visual_trigger:
-                self.current_task_status = "PLACING"  # 告知状态机开始进入放置阶段
-
-            # ----------------- 步骤 2：特定位置放置 -----------------
-            self.wait_if_stopped()
-            if self.active_running_task is None:
-                continue
-            self.get_logger().info(f"【队列处理】第二步：执行放置位置 {place_pos}")
-            success_place = self.send_action_goal_sync(place_pos)
-            if not success_place:
-                self.get_logger().warn(f"【队列处理】第二步放置执行未报告成功。")
-
-            # 放完后原地等待 3 秒
-            self.get_logger().info("【队列处理】第二步动作完成，等待...")
-            time.sleep(3.0)
-
-            # ----------------- 放置检验 -----------------
-            self.wait_if_stopped()
-            if self.active_running_task is None:
-                continue
-            if is_visual_trigger:
-                self.current_task_status = "VERIFYING"
-                self.get_logger().info("【队列处理】已触发放置校验，等待图像流进行自适应位置确认...")
-                
-                # 在判定开始前先初始化验证结果为 False
-                self.last_verification_success = False
-
-                # 阻塞等待图像回调将状态置为 "VERIFIED"
-                start_time = time.time()
-                while self.current_task_status == "VERIFYING" and (time.time() - start_time) < 5.0:
-                    self.wait_if_stopped()
-                    if self.active_running_task is None:
-                        break
-                    time.sleep(0.1)
-                
                 if self.active_running_task is None:
                     continue
 
-                if self.current_task_status == "VERIFYING":
-                    self.get_logger().warn("【队列处理】放置校验超时（未能在 5.0 秒内获取到验证反馈），强制继续回位动作。")
-                else:
-                    self.get_logger().info("【队列处理】自适应放置校验处理完成，继续执行回位。")
+                if is_visual_trigger:
+                    self.get_logger().info(f"【队列处理】检测到视觉触发任务 [{task_dict.get('task_id')}]，延迟 2.0 秒以确保底层完全接收并解析坐标...")
+                    time.sleep(2.0)
+                    self.current_task_status = "PICKING"  # 进入拾取动作阶段
+
+                self.get_logger().info(f"【队列处理】开始执行：抓取位 {pick_pos} -> 放置位 {place_pos}")
+
+                # ----------------- 状态校验机制 -----------------
+                # 在执行具体的抓取动作（第一步）前，检查机械臂当前的运行状态。
+                last_log_time = 0.0
+                is_reset_break = False
+                while rclpy.ok():
+                    # 若中途触发了停止模式，挂起在此状态校验步骤
+                    self.wait_if_stopped()
+                    if self.active_running_task is None:
+                        is_reset_break = True
+                        break
+
+                    with self.status_lock:
+                        current_status = self.latest_arm_status.strip().upper()
                     
-                    # =========================================================================
-                    # 核心加算逻辑：如果图像检测结果证实已被放置，则通过 service 向统计节点发送数据 +1
-                    # =========================================================================
-                    if self.last_verification_success:
-                        t_class_id = task_dict.get('target_class_id')
-                        if t_class_id is not None:
-                            self.get_logger().info(f"【校验成功提报】已被放置检验确认！正在发送统计累加数据，类别 ID: {t_class_id}")
-                            # 同步调用统计加算接口，在后台线程中运行，不阻碍主图像事件流转
-                            self.call_add_class_count_sync(int(t_class_id), 1)
+                    if current_status in ["AVAILABLE", "BUSY"] and current_status not in ["STOP", "STOPPED", "ESTOP"]:
+                        self.get_logger().info(f"【状态检查】机械臂状态确认: {current_status}。准备开始执行抓取动作。")
+                        break
+                    else:
+                        now = time.time()
+                        if now - last_log_time >= 3.0:
+                            self.get_logger().warn(
+                                f"【状态检查阻断】当前机械臂状态为 [{current_status}] (不符合可执行条件 AVAILABLE 和 BUSY)，挂起抓取动作。等待中..."
+                            )
+                            last_log_time = now
+                        time.sleep(0.1)
 
-            # ----------------- 步骤 3：返回初始位置 -----------------
-            self.wait_if_stopped()
-            if self.active_running_task is None:
-                continue
-            self.get_logger().info(f"【队列处理】第三步：执行返回初始位置以移开机械臂 (CMD: {self.home_cmd_id})")
-            success_home = self.send_action_goal_sync(self.home_cmd_id)
-            if not success_home:
-                self.get_logger().warn(f"【队列处理】第三步返回初始位置执行未报告成功。")
+                if is_reset_break or self.active_running_task is None:
+                    continue
 
-            # 等待机械臂完全回位，彻底离开相机对仓库的视野
-            self.get_logger().info("【队列处理】第三步动作完成，等待以确保机械臂完全离开视野...")
-            time.sleep(3.0)
+                # ----------------- 步骤 1：特定位置抓起 -----------------
+                self.wait_if_stopped()
+                if self.active_running_task is None:
+                    continue
+                self.get_logger().info(f"【队列处理】第一步：执行抓取位置 {pick_pos}")
+                success_pick = self.send_action_goal_sync(pick_pos)
+                if not success_pick:
+                    self.get_logger().warn(f"【队列处理】第一步抓取执行未报告成功，仍将等待并继续下一步动作。")
 
-            # =========================================================================
-            # 核心修正：直接在工作线程中完成单个子任务的流程结算，重置各状态位。
-            # 这避开了工作线程已置空 active_running_task，而图像线程未接收到 COMPLETED 的竞态挂起。
-            # =========================================================================
-            if is_visual_trigger:
-                task_id = task_dict.get('task_id', 'unknown')
-                self.completed_task_ids.add(task_id)
-                self.get_logger().info(f"【任务完成】子任务 [{task_id}] 抓放、回位流程执行完毕，已记录。")
-                
-                self.current_task_status = "IDLE"
-                self.state = "IDLE"
+                # 抓完后原地等待 3 秒
+                self.get_logger().info("【队列处理】第一步动作完成，等待...")
+                time.sleep(3.0)
 
-                # 任务结算完成，且物理状态无锁定时，将机械臂重新重置为 AVAILABLE（代号 "1"）
-                with self.status_lock:
-                    current_status = self.latest_arm_status.strip().upper()
+                # 第一阶段拾取完成，准备转换状态进行第二阶段放置
+                if is_visual_trigger:
+                    self.current_task_status = "PLACING"  # 告知状态机开始进入放置阶段
 
-                if current_status == "BUSY":
-                    arm_status_msg = String()
-                    arm_status_msg.data = "1"
-                    self.arm_status_control_pub.publish(arm_status_msg)
-                    self.get_logger().info("【任务完成】当前处于 BUSY 状态，规划器已自动重置机械臂为 AVAILABLE。")
-                else:
-                    self.get_logger().warn(
-                        f"【任务完成】检测到当前机械臂处于非 BUSY 状态 (当前状态为: [{self.latest_arm_status}])，规划器放弃发布 AVAILABLE 重置信号，以防篡改安全锁定状态。"
-                    )
+                # ----------------- 步骤 2：特定位置放置 -----------------
+                self.wait_if_stopped()
+                if self.active_running_task is None:
+                    continue
+                self.get_logger().info(f"【队列处理】第二步：执行放置位置 {place_pos}")
+                success_place = self.send_action_goal_sync(place_pos)
+                if not success_place:
+                    self.get_logger().warn(f"【队列处理】第二步放置执行未报告成功。")
 
-            self.get_logger().info(f"【队列处理】子任务 [{task_dict.get('task_id')}] 抓放、回位流程结束。")
-            self.task_queue.task_done()
-            self.active_running_task = None  # 置空
+                # 放完后原地等待 3 秒
+                self.get_logger().info("【队列处理】第二步动作完成，等待...")
+                time.sleep(3.0)
+
+                # ----------------- 放置检验 -----------------
+                self.wait_if_stopped()
+                if self.active_running_task is None:
+                    continue
+                if is_visual_trigger:
+                    self.current_task_status = "VERIFYING"
+                    self.get_logger().info("【队列处理】已触发放置校验，等待图像流进行自适应位置确认...")
+                    
+                    # 在判定开始前先初始化验证结果为 False
+                    self.last_verification_success = False
+
+                    # 阻塞等待图像回调将状态置为 "VERIFIED"
+                    start_time = time.time()
+                    while self.current_task_status == "VERIFYING" and (time.time() - start_time) < 5.0:
+                        self.wait_if_stopped()
+                        if self.active_running_task is None:
+                            break
+                        time.sleep(0.1)
+                    
+                    if self.active_running_task is None:
+                        continue
+
+                    if self.current_task_status == "VERIFYING":
+                        self.get_logger().warn("【队列处理】放置校验超时（未能在 5.0 秒内获取到验证反馈），强制继续回位动作。")
+                    else:
+                        self.get_logger().info("【队列处理】自适应放置校验处理完成，继续执行回位。")
+                        
+                        # =========================================================================
+                        # 核心加算逻辑：如果图像检测结果证实已被放置，则通过 service 向统计节点发送数据 +1
+                        # =========================================================================
+                        if self.last_verification_success:
+                            t_class_id = task_dict.get('target_class_id')
+                            if t_class_id is not None:
+                                self.get_logger().info(f"【校验成功提报】已被放置检验确认！正在发送统计累加数据，类别 ID: {t_class_id}")
+                                # 同步调用统计加算接口，在后台线程中运行，不阻碍主图像事件流转
+                                self.call_add_class_count_sync(int(t_class_id), 1)
+
+                # ----------------- 步骤 3：返回初始位置 -----------------
+                self.wait_if_stopped()
+                if self.active_running_task is None:
+                    continue
+                self.get_logger().info(f"【队列处理】第三步：执行返回初始位置以移开机械臂 (CMD: {self.home_cmd_id})")
+                success_home = self.send_action_goal_sync(self.home_cmd_id)
+                if not success_home:
+                    self.get_logger().warn(f"【队列处理】第三步返回初始位置执行未报告成功。")
+
+                # 等待机械臂完全回位，彻底离开相机对仓库的视野
+                self.get_logger().info("【队列处理】第三步动作完成，等待以确保机械臂完全离开视野...")
+                time.sleep(3.0)
+
+            except Exception as e:
+                self.get_logger().error(f"【严重错误】后台处理任务时崩溃，已被捕获防止线程死亡: {e}")
+
+            finally:
+                # =========================================================================
+                # 无论正常执行还是报错跳出，都必须安全清空状态，否则将出现永远不扫码！
+                # =========================================================================
+                try:
+                    if 'is_visual_trigger' in locals() and is_visual_trigger and task_dict:
+                        task_id = task_dict.get('task_id', 'unknown')
+                        self.completed_task_ids.add(task_id)
+                        self.get_logger().info(f"【任务完成】子任务 [{task_id}] 抓放、回位流程结束（或已异常中断），已记录。")
+                        
+                        self.current_task_status = "IDLE"
+                        self.state = "IDLE"
+
+                        # 无条件重置机械臂状态为 AVAILABLE
+                        arm_status_msg = String()
+                        arm_status_msg.data = "1"
+                        self.arm_status_control_pub.publish(arm_status_msg)
+                        self.get_logger().info("【任务完成】已发布 AVAILABLE 重置信号。")
+                except Exception:
+                    pass
+
+                self.task_queue.task_done()
+                self.active_running_task = None  # 务必置空，放行下一次图像扫描
+
 
     def external_command_callback(self, msg):
         """
@@ -788,19 +791,21 @@ class PlanningCoordinatorNode(Node):
                 self._last_task_ids = current_task_ids
 
             # 筛选出当前还未被执行的子任务
-            uncompleted_tasks = [t for t in tasks if t.get('task_id') not in self.completed_task_ids]
+            # 【修复点】：仅检查配置合法的有效任务，跳过无效配置项带来的重置死锁
+            valid_tasks = [t for t in tasks if t.get('target_class_id') is not None]
+            uncompleted_tasks = [t for t in valid_tasks if t.get('task_id') not in self.completed_task_ids]
 
             # =========================================================================
             # 修正：支持任务链自动循环重复（“任务是可重复的”）
             # 当配置文件中的所有抓放任务已全部顺序执行完毕时，自动重置已完成集合，准备开始下一轮循环。
             # =========================================================================
-            if not uncompleted_tasks:
+            if not uncompleted_tasks and valid_tasks:
                 self.get_logger().info(
-                    f"【任务重置】所有指定的 {len(tasks)} 个任务已全部顺序执行完成。规划器已自动重置任务链，准备开启下一轮循环..."
+                    f"【任务重置】所有指定的 {len(valid_tasks)} 个任务已全部顺序执行完成。规划器已自动重置任务链，准备开启下一轮循环..."
                 )
                 self.completed_task_ids.clear()
                 # 重新载入完整的任务，使当前图像帧可以立即进行扫描和任务配对
-                uncompleted_tasks = [t for t in tasks]
+                uncompleted_tasks = [t for t in valid_tasks]
 
             # 1. 扫描分类区的所有任务目标并记录下来
             with self.model_lock:
