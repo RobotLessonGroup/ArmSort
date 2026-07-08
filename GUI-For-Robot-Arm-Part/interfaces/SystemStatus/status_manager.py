@@ -7,16 +7,23 @@ GUI 应用只需导入本模块，并在对应的操作回调中调用相关函�
 或者通过调用 '/{arm_id}/get_arm_status' Service 主动获取当前状态。
 """
 
+from __future__ import annotations
+
 import rclpy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger  # 新增：导入标准触发服务类型用于获取状态
 from typing import Dict, List
 import time
 
+# 显式导入 lazy 子模块，避免 in-line type annotation 求值时 AttributeError
+from rclpy.publisher import Publisher  # noqa: F401
+from rclpy.client import Client        # noqa: F401
+from rclpy.node import Node            # noqa: F401
+
 # 全局字典，用于缓存各个通道的发布者。
 # 避免频繁创建和销毁发布者（ROS 2 频繁重建发布者可能会导致前几条数据丢包）
-_publishers_cache: Dict[str, rclpy.publisher.Publisher] = {}
-_clients_cache: Dict[str, rclpy.client.Client] = {}  # 新增：全局客户端缓存
+_publishers_cache: Dict[str, Publisher] = {}
+_clients_cache: Dict[str, Client] = {}  # 新增：全局客户端缓存
 
 
 def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) -> bool:

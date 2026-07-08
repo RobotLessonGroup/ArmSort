@@ -6,6 +6,7 @@ from Communication.image_controller import shutdown_all_image_controllers, get_l
 from YOLO.predict_single_image import load_model, predict_single_image1
 import numpy as np
 from Communication.action_controller import send_quick_command as actionControllerSendQuickCommand
+from YOLO.labels import MODEL_LABELS
 
 # 加载 ONNX 模型
 model = load_model("./model/best.onnx")
@@ -42,7 +43,7 @@ def ai_inference_loop():
                     cv2.circle(frame, center, radius=5, color=(0, 0, 255), thickness=-1)
                
                     # 提取要显示的文本内容
-                    label_text = f"ID: {class_id}, Score: {score:.2f}"
+                    label_text = f"ID: {MODEL_LABELS[class_id]}, Score: {score:.2f}"
                     text_position = (center[0] + 10, center[1])
 
                     # 第一步：绘制底部的黑色粗边框（厚度设为 3，颜色为纯黑 (0, 0, 0)）

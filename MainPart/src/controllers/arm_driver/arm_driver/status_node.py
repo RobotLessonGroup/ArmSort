@@ -2,151 +2,239 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
+from std_srvs.srv import Trigger  # 导入标准的触发服务类型，用于“获取/查询”状态
 import threading
 import sys
+from functools import partial  # 用于在多设备订阅/服务注册时传递 arm_id 参数
 
-# 导入底层硬件 SDK 客户端
+# 导入底层硬件 SDK 和配置函数
 from arm_sdk.hqyj_mqtt import MQTTClient
+from arm_sdk.arm_info import get_arm_info
 
 class ArmStatusNode(Node):
     def __init__(self):
         super().__init__('arm_status_node')
-        self.get_logger().info('状态回传与模拟节点启动中...')
-
-        # 1. 声明并读取参数
-        self.declare_parameter('broker_ip', '127.0.0.1')
-        self.declare_parameter('port', 1883)
-        # 参数：manual_status 
-        # - False: 正常模式（读取并回传物理硬件真实数据）
-        # - True : 测试模式（允许手动调试[上线]、[离线]、[检修]、[故障恢复]状态）
-        self.declare_parameter('manual_status', False)
-
-        broker_ip = self.get_parameter('broker_ip').get_parameter_value().string_value
-        port = self.get_parameter('port').get_parameter_value().integer_value
+        # 默认开启手动调试模式，可在终端直接显示控制菜单
+        self.declare_parameter('manual_status', True)
         self.manual_status = self.get_parameter('manual_status').get_parameter_value().bool_value
 
-        # 2. 初始化底层硬件只读连接（只读，即使没有真机连接，捕获异常即可）
-        self.mqtt_client = MQTTClient(broker_ip, port, "state", "control")
-        try:
-            if hasattr(self.mqtt_client, 'connect'):
-                self.mqtt_client.connect()
-        except Exception as e:
-            self.get_logger().warn(f'初始化 MQTT 连接失败（如处于纯软件测试模式可忽略）: {e}')
-
-        self.joint_names = ['joint_1', 'joint_2', 'joint_3', 'joint_4', 'joint_5', 'joint_6']
-
-        # 3. 初始化变量
-        self.current_angles = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        
-        # === 核心设计：定义状态映射字典 ===
-        self.arm_status_string = "ONLINE"  # 默认状态为 [上线]
-
+        self.arms_data = {}
+        # 修正 "1" 为 "AVAILABLE" 保持与状态管理器一致
+        # 新增 "6", "Stop", "STOP" 对急停 Stop 状态的支持
         self.status_mapping = {
-            "1": "ONLINE",        # 上线
-            "2": "OFFLINE",       # 离线
-            "3": "MAINTENANCE",   # 检修
-            "4": "RECOVERY"       # 故障恢复
-        }
-        
-        self.status_zh_mapping = {
-            "ONLINE": "上线 [ONLINE]",
-            "OFFLINE": "离线 [OFFLINE]",
-            "MAINTENANCE": "检修 [MAINTENANCE]",
-            "RECOVERY": "故障恢复 [RECOVERY]"
+            "1": "AVAILABLE", 
+            "2": "OFFLINE", 
+            "3": "MAINTENANCE", 
+            "4": "RECOVERY",
+            "5": "BUSY",
+            "6": "Stop",
+            "Stop": "Stop",
+            "STOP": "Stop"
         }
 
-        # 4. 创建发布者
-        self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
-        self.status_pub = self.create_publisher(String, '/arm_status', 10)
+        # 获取配置并解析字典
+        try:
+            info = get_arm_info()
+            if isinstance(info, dict) and 'mqtt' in info:
+                normal = info.get('normal', {})
+                mqtt = info.get('mqtt', {})
+                
+                arm_id = normal.get('name', 'Arm_A')
+                ip = mqtt.get('ip', '127.0.0.1')
+                port = mqtt.get('port', 1883)
+                sub_t = mqtt.get('state_topic', 'state')
+                pub_t = mqtt.get('control_topic', 'control')
 
-        # 5. 根据模式执行不同逻辑
+                # 初始化机械臂并动态绑定订阅器
+                self.setup_single_arm(arm_id, ip, port, sub_t, pub_t)
+            else:
+                self.get_logger().error("未能解析到有效的配置数据，请检查 arm_info.yml")
+        except Exception as e:
+            self.get_logger().error(f"加载机械臂配置失败: {e}")
+
+        # 启动手动调试终端线程
         if self.manual_status:
-            self.get_logger().info('检测到【测试模式】：已启动终端手动调状态线程。')
             self.input_thread = threading.Thread(target=self.manual_input_loop)
             self.input_thread.daemon = True
             self.input_thread.start()
-        else:
-            self.get_logger().info('检测到【正常模式】：将自动高频回传物理电机的真实状态。')
 
-        # 6. 创建定时器，以 20Hz（每 0.05 秒一次）循环发布状态
+        # 创建定时器：20Hz 并行发布数据
         self.timer = self.create_timer(0.05, self.timer_callback)
+        self.get_logger().info('状态回传节点启动成功...')
+
+    def setup_single_arm(self, arm_id, ip, port, sub_t, pub_t):
+        mqtt_client = MQTTClient(ip, port, sub_t, pub_t)
+        mqtt_client.mqtt_conn_status = "OFFLINE"
+
+        def patch_on_connect(client_obj, userdata, flags, rc):
+            if rc == 0:
+                print(f"\n[系统通知] {arm_id} MQTT连接成功 (rc=0)")
+                mqtt_client.mqtt_conn_status = "AVAILABLE"
+            else:
+                print(f"\n[系统通知] {arm_id} MQTT连接失败 (rc={rc})")
+                mqtt_client.mqtt_conn_status = "OFFLINE"
+
+        mqtt_client.client.on_connect = patch_on_connect
+
+        # 注册该机械臂的基础结构体与发布者
+        self.arms_data[arm_id] = {
+            'mqtt': mqtt_client,
+            'joint_pub': self.create_publisher(JointState, f'/{arm_id}/joint_states', 10),
+            'status_pub': self.create_publisher(String, f'/{arm_id}/arm_status', 10),
+            'manual_state_val': "AVAILABLE",
+            'joint_names': [f'joint_{i+1}' for i in range(6)]
+        }
+
+        # 2. 动态为当前设备创建独立的控制 Topic 订阅器: /{arm_id}/arm_status_control
+        control_topic = f'/{arm_id}/arm_status_control'
+        self.arms_data[arm_id]['control_sub'] = self.create_subscription(
+            String,
+            control_topic,
+            partial(self.status_control_callback, arm_id=arm_id),
+            10
+        )
+        self.get_logger().info(f"已成功绑定机械臂 [{arm_id}] 的独立控制通道: {control_topic}")
+
+        # 3. 动态开放用于获取状态的 Service 接口: /{arm_id}/get_arm_status
+        get_status_service = f'/{arm_id}/get_arm_status'
+        self.arms_data[arm_id]['get_status_srv'] = self.create_service(
+            Trigger,
+            get_status_service,
+            partial(self.get_status_callback, arm_id=arm_id)
+        )
+        self.get_logger().info(f"已成功开放机械臂 [{arm_id}] 的状态获取服务通道: {get_status_service}")
+
+    def status_control_callback(self, msg: String, arm_id: str):
+        """
+        单设备控制 Topic 的回调函数。当 GUI 界面调用 status_manager 触发本 Topic 时运行。
+        """
+        input_val = msg.data.strip()
+        
+        # 将接收到的代号映射为具体状态字符 (例如 "2" -> "OFFLINE", "5" -> "BUSY", "Stop" -> "Stop")
+        target_status = self.status_mapping.get(input_val, input_val)
+
+        # 兼容不区分大小写的急停输入控制，直接格式化为标准的 "Stop"
+        if input_val.upper() in ["STOP", "ESTOP"]:
+            target_status = "Stop"
+
+        # 状态合法性校验 (包含对 "Stop" 字符的合法判断)
+        valid_statuses = set(self.status_mapping.values())
+        if target_status in valid_statuses:
+            self.arms_data[arm_id]['manual_state_val'] = target_status
+            self.get_logger().info(
+                f"[Topic 控制成功] 已将设备 {arm_id} 的手动状态更改为: {target_status}"
+            )
+        else:
+            self.get_logger().warn(
+                f"[Topic 控制失败] 尝试向 {arm_id} 写入非法状态字: {msg.data}"
+            )
+
+    def get_status_callback(self, request, response, arm_id: str):
+        """
+        单设备状态获取服务的响应回调函数。
+        """
+        data = self.arms_data.get(arm_id)
+        if data:
+            # 统一计算实际生效状态，保证服务反馈与话题内容一致
+            if self.manual_status:
+                effective_status = data['manual_state_val']
+            else:
+                if data['mqtt'].mqtt_conn_status == "OFFLINE":
+                    effective_status = "OFFLINE"
+                else:
+                    effective_status = data['manual_state_val']
+            
+            response.success = True
+            response.message = effective_status  # 返回状态字符串，例如 "BUSY" 或 "Stop"
+        else:
+            response.success = False
+            response.message = f"未找到机械臂 {arm_id} 的状态数据。"
+        return response
 
     def manual_input_loop(self):
         """
-        测试模式下的手动调状态逻辑：通过输入数字切换机器状态
+        本地手动调试终端：用于在启动节点时通过命令行手动更新状态
         """
-        print("\n================== 机械臂状态手动调试终端 ==================")
-        print("请输入对应数字进行机械臂状态调动:")
-        print("  [1] : 调动为 -> 上线 (ONLINE)")
-        print("  [2] : 调动为 -> 离线 (OFFLINE)")
-        print("  [3] : 调动为 -> 检修 (MAINTENANCE)")
-        print("  [4] : 调动为 -> 故障恢复 (RECOVERY)")
-        print("  [exit] : 退出程序")
-        print("==========================================================")
-
+        import time
+        time.sleep(0.5)
+        
         while rclpy.ok():
+            ids = list(self.arms_data.keys())
+            if not ids:
+                time.sleep(1.0)
+                continue
             try:
-                user_input = input("\n请选择调动状态 (输入1-4) >> ").strip()
-                if user_input == 'exit':
-                    rclpy.shutdown()
-                    sys.exit(0)
+                print("\n================ 机械臂状态调试终端 ================")
+                for i, aid in enumerate(ids):
+                    print(f" [{i+1}] {aid} (当前手动状态: {self.arms_data[aid]['manual_state_val']})")
+                
+                choice = input("选择序号 (或输入 exit 退出) >> ").strip()
+                if choice == 'exit':
+                    break
 
-                # 根据输入匹配状态并更新
-                if user_input in self.status_mapping:
-                    self.arm_status_string = self.status_mapping[user_input]
-                    zh_name = self.status_zh_mapping[self.arm_status_string]
-                    self.get_logger().info(f'【手动调状态】状态成功调动为: {zh_name}')
-                else:
-                    print("输入错误！请输入数字 1、2、3、4 或输入 exit 退出。")
-            except (KeyboardInterrupt, SystemExit):
+                if choice.isdigit() and 1 <= int(choice) <= len(ids):
+                    target = ids[int(choice)-1]
+                    # 控制终端增加对 [5]BUSY 和 [6]STOP 的菜单支持
+                    print(f"设置 {target}: [1]AVAILABLE [2]OFFLINE [3]MAINTENANCE [4]RECOVERY [5]BUSY [6]STOP")
+                    s_idx = input("输入状态数字 >> ").strip()
+                    
+                    if s_idx in self.status_mapping or s_idx.upper() in ["STOP", "ESTOP"]:
+                        if s_idx.upper() in ["STOP", "ESTOP"]:
+                            target_status = "Stop"
+                        else:
+                            target_status = self.status_mapping[s_idx]
+                        self.arms_data[target]['manual_state_val'] = target_status
+                        print(f"[系统通知] 修改成功，{target} 状态已变更为: {target_status}")
+                    else:
+                        print("[错误] 输入的状态无效，请重新选择。")
+            except Exception as e:
+                print(f"[错误] 终端交互异常: {e}")
                 break
 
     def timer_callback(self):
-        # A. 关节角度发布
-        joint_state = JointState()
-        joint_state.header.stamp = self.get_clock().now().to_msg()
-        joint_state.name = self.joint_names
-
-        if self.manual_status:
-            # 调试模式下：如果处于“离线”或“检修”，关节角度清零（模拟不可用）
-            if self.arm_status_string in ["OFFLINE", "MAINTENANCE"]:
-                joint_state.position = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for arm_id, data in self.arms_data.items():
+            # =========================================================================
+            # 1. 计算当前实际生效的状态值 (Effective Status)
+            # 统一手动调试模式与 MQTT 硬件模式的逻辑分支，防止非手动模式下忽略 Stop/BUSY 指令
+            # =========================================================================
+            if self.manual_status:
+                effective_status = data['manual_state_val']
             else:
-                joint_state.position = self.current_angles
-        else:
-            # 正常模式下调用物理 SDK 获取真实的电机角度
-            try:
-                real_angles = self.mqtt_client.get_current_angles()
-                joint_state.position = real_angles
-                self.current_angles = real_angles  # 缓存真实角度
-            except Exception as e:
-                self.get_logger().warn(f'读取机械臂关节位置失败: {e}')
-                return
-
-        self.joint_pub.publish(joint_state)
-
-        # B. 发布通用运行状态数据
-        status_msg = String()
-        if self.manual_status:
-            # 直接发布手动调试的状态字符
-            status_msg.data = self.arm_status_string
-        else:
-            # 正常模式下，读取物理硬件的真实连接和报错状态
-            try:
-                is_connected = self.mqtt_client.is_connected() if hasattr(self.mqtt_client, 'is_connected') else True
-                if is_connected:
-                    status_msg.data = "ONLINE"       # 正常在线，即上线
+                if data['mqtt'].mqtt_conn_status == "OFFLINE":
+                    effective_status = "OFFLINE"
                 else:
-                    status_msg.data = "OFFLINE"      # 硬件断开，即离线
-            except Exception as e:
-                status_msg.data = "OFFLINE"
+                    # 如果硬件 MQTT 连接在线，则依据控制通道赋予的状态（如 Stop 或 BUSY）进行渲染
+                    effective_status = data['manual_state_val']
 
-        self.status_pub.publish(status_msg)
+            # =========================================================================
+            # 2. 关节数据发布
+            # 关节位置根据 effective_status 进行统一的兼容性输出
+            # =========================================================================
+            js = JointState()
+            js.header.stamp = self.get_clock().now().to_msg()
+            js.name = data['joint_names']
+            
+            if effective_status == "AVAILABLE":
+                js.position = [1.0] * 6
+            else:
+                js.position = [0.0] * 6
+            
+            data['joint_pub'].publish(js)
+
+            # =========================================================================
+            # 3. 状态数据发布
+            # 将统一计算后的状态直接下发到话题中
+            # =========================================================================
+            status_msg = String()
+            status_msg.data = effective_status
+            data['status_pub'].publish(status_msg)
 
     def destroy_node(self):
-        self.get_logger().info('正在关闭状态节点...')
-        if hasattr(self.mqtt_client, 'disconnect'):
-            self.mqtt_client.disconnect()
+        for arm_id, data in self.arms_data.items():
+            try:
+                data['mqtt'].client.disconnect()
+            except: 
+                pass
         super().destroy_node()
 
 def main(args=None):

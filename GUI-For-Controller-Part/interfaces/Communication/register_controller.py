@@ -1,63 +1,160 @@
+"""
+设备注册控制器
+
+提供两种方式获取已注册机械臂列表：
+  1. 话题订阅 /registered_arms_list (TRANSIENT_LOCAL QoS)
+     - 注册中心每次变更时推送，新订阅者立即获得最新状态
+     - 推荐方式：实时更新，无需轮询
+  2. 服务调用 /get_registered_arms (std_srvs/srv/Trigger)
+     - 主动发起呼叫获取当前列表
+     - 回退方式：话题不可用时使用
+"""
 import rclpy
 from rclpy.node import Node
-from std_srvs.srv import Trigger  # 导入标准触发服务
+from rclpy.qos import QoSProfile, DurabilityPolicy
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
 import json
+import threading
+
+
+# ================================================================
+# 话题订阅：实时接收注册中心推送的 /registered_arms_list
+# ================================================================
+
+class RegisteredArmsSubscriber(Node):
+    """订阅 /registered_arms_list 话题，缓存最新设备列表"""
+
+    def __init__(self, callback_on_update=None):
+        super().__init__('gui_registered_arms_subscriber')
+
+        # TRANSIENT_LOCAL: 新订阅者立即收到注册中心保留的最后一条消息
+        qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+        self.sub = self.create_subscription(
+            String,
+            '/registered_arms_list',
+            self._callback,
+            qos
+        )
+        self.latest_arms: dict = {}
+        self._external_callback = callback_on_update
+        self.get_logger().info("GUI 设备列表订阅者已创建，订阅话题: /registered_arms_list (TRANSIENT_LOCAL)")
+
+    def _callback(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+            self.latest_arms = data
+            if self._external_callback:
+                self._external_callback(data)
+        except json.JSONDecodeError as e:
+            self.get_logger().error(f"解析 /registered_arms_list 消息失败: {e}")
+
+
+class ArmsListController:
+    """
+    设备列表控制器（供 GUI 层调用）
+
+    后台订阅 /registered_arms_list，实时缓存设备列表。
+    用法:
+        ctrl = ArmsListController()
+        arms = ctrl.get_cached_arms()
+        ctrl.destroy()
+    """
+
+    def __init__(self, callback_on_update=None):
+        if not rclpy.ok():
+            rclpy.init()
+
+        self.node = RegisteredArmsSubscriber(callback_on_update)
+
+        self._stop_event = threading.Event()
+        self._spin_thread = threading.Thread(target=self._spin_loop, daemon=True)
+        self._spin_thread.start()
+
+    def _spin_loop(self):
+        executor = rclpy.executors.SingleThreadedExecutor()
+        executor.add_node(self.node)
+        while rclpy.ok() and not self._stop_event.is_set():
+            executor.spin_once(timeout_sec=0.05)
+        executor.remove_node(self.node)
+
+    def get_cached_arms(self) -> dict:
+        """
+        获取缓存的设备列表（由 /registered_arms_list 话题推送）
+        :return: {sn: {name, ip, port, model, status, ...}, ...}
+        """
+        return self.node.latest_arms.copy()
+
+    def get_arm_names(self) -> list:
+        """获取已注册机械臂的名称列表"""
+        arms = self.node.latest_arms
+        return [info.get("name", sn) for sn, info in arms.items()]
+
+    def get_arm_info(self, sn: str) -> dict:
+        """获取指定 SN 的机械臂信息"""
+        return self.node.latest_arms.get(sn, {}).copy()
+
+    def is_online(self, sn: str) -> bool:
+        """根据缓存的 status 字段判断是否在线"""
+        info = self.node.latest_arms.get(sn, {})
+        return info.get("status") == "online"
+
+    def destroy(self):
+        self._stop_event.set()
+        if self._spin_thread.is_alive():
+            self._spin_thread.join(timeout=1.0)
+        self.node.destroy_node()
+
+
+# ================================================================
+# 服务调用：主动向 /get_registered_arms 发起请求（回退方式）
+# ================================================================
 
 def get_registered_arms(timeout_sec=2.0, node=None):
     """
-    【核心功能函数】主动呼叫注册中心服务，获取当前已注册的机器（机械臂）列表。
-    
-    :param timeout_sec: 等待服务的超时时间（秒），防止注册中心未启动时程序无限挂起
-    :param node: 可选，外部传入的已有 ROS 2 节点。如果传入，将复用该节点以提高效率
-    :return: 包含已注册机械臂信息的字典，键为序列号(SN)，值为属性字典。若失败或超时则返回空字典 {}
+    【服务调用】主动呼叫注册中心服务，获取当前已注册的机械臂列表。
+
+    :param timeout_sec: 等待服务的超时时间（秒）
+    :param node: 可选，外部传入的已有 ROS 2 节点以复用
+    :return: 已注册机械臂信息字典，键为 SN。失败返回 {}
     """
     need_shutdown = False
-    
-    # 1. 确保 rclpy 已经初始化
+
     if not rclpy.ok():
         rclpy.init()
         need_shutdown = True
 
-    # 2. 确定使用的节点对象
     temp_node = node
     if temp_node is None:
-        # 如果外部没有传入活跃节点，则临时创建一个以处理收发
-        temp_node = Node('status_controller_query_client')
+        temp_node = Node('register_controller_query_client')
 
-    # 3. 创建服务客户端
     client = temp_node.create_client(Trigger, '/get_registered_arms')
 
-    # 4. 等待服务上线
     if not client.wait_for_service(timeout_sec=timeout_sec):
         temp_node.get_logger().error(
-            f"无法连接到注册中心服务 '/get_registered_arms'，超时时间: {timeout_sec}s。"
+            f"无法连接到注册中心服务 '/get_registered_arms'，超时: {timeout_sec}s"
         )
-        # 清理临时创建的节点
         if node is None:
             temp_node.destroy_node()
         if need_shutdown:
             rclpy.shutdown()
         return {}
 
-    # 5. 发送异步请求并阻塞式等待响应
     req = Trigger.Request()
     future = client.call_async(req)
-    
-    # spin_until_future_complete 会阻塞当前线程，直到收到服务端的 Response 报文
     rclpy.spin_until_future_complete(temp_node, future)
 
     arms_dict = {}
     try:
         result = future.result()
         if result and result.success:
-            # 反序列化 JSON 报文
             arms_dict = json.loads(result.message)
         else:
-            temp_node.get_logger().error("注册中心服务请求成功，但返回了失败状态。")
+            temp_node.get_logger().error("注册中心服务返回失败状态")
     except Exception as e:
-        temp_node.get_logger().error(f"解析注册中心返回的设备数据失败: {e}")
+        temp_node.get_logger().error(f"解析注册中心返回数据失败: {e}")
 
-    # 6. 销毁临时资源
     if node is None:
         temp_node.destroy_node()
     if need_shutdown:
@@ -67,34 +164,22 @@ def get_registered_arms(timeout_sec=2.0, node=None):
 
 
 def is_machine_online(name_or_sn: str, timeout_sec=2.0, node=None) -> bool:
-    """
-    【辅助便利函数】检查指定的机器名称 (Name) 或唯一序列号 (SN) 是否在线。
-    """
+    """检查指定机器是否在线（通过服务调用）"""
     arms = get_registered_arms(timeout_sec=timeout_sec, node=node)
-    
-    # 先匹配序列号 (key)
     if name_or_sn in arms:
-        return True
-        
-    # 再匹配名称 (name 属性)
+        return arms[name_or_sn].get("status") == "online"
     for info in arms.values():
         if info.get('name') == name_or_sn:
-            return True
-            
+            return info.get("status") == "online"
     return False
 
 
 def get_machine_details(name_or_sn: str, timeout_sec=2.0, node=None) -> dict:
-    """
-    【辅助便利函数】获取指定机器的详细配置信息（如 IP、端口、型号、生产日期等）。
-    """
+    """获取指定机器的详细配置信息（通过服务调用）"""
     arms = get_registered_arms(timeout_sec=timeout_sec, node=node)
-    
     if name_or_sn in arms:
         return arms[name_or_sn]
-        
     for info in arms.values():
         if info.get('name') == name_or_sn:
             return info
-            
     return {}
