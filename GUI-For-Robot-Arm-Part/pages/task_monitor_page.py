@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer
 
-from .. import state as gui_state
+import state as gui_state
 
 
 class TaskMonitorPage(QWidget):
@@ -32,7 +32,7 @@ class TaskMonitorPage(QWidget):
 
         title = QLabel("任务监控")
         title.setObjectName("PageHeader")
-        desc = QLabel("各机械臂当前任务与执行进度 · 状态来自 StatusManager.get_status · 进度来自 GUI 任务模拟器")
+        desc = QLabel('各机械臂当前状态与任务 · 状态来自 StatusManager.get_status · BUSY 时任务显示"分拣物品"')
         desc.setObjectName("PageDesc")
         layout.addWidget(title)
         layout.addWidget(desc)
@@ -41,12 +41,12 @@ class TaskMonitorPage(QWidget):
         body.setContentsMargins(24, 8, 24, 8)
         body.setSpacing(12)
 
-        # ---- 任务进度表 ----
-        table_box = QGroupBox("任务进度总览")
+        # ---- 任务状态表 ----
+        table_box = QGroupBox("任务状态总览")
         t_layout = QVBoxLayout()
-        self.table = QTableWidget(0, 5)
+        self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(
-            ["机械臂", "当前状态", "当前任务", "执行进度", "进度%"]
+            ["机械臂", "当前状态", "当前任务", "最后查询"]
         )
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
@@ -84,7 +84,7 @@ class TaskMonitorPage(QWidget):
         self.arm_list = arm_list
 
     def _refresh(self):
-        """刷新任务进度表"""
+        """刷新任务状态表"""
         if not self.arm_list:
             return
         self.table.setRowCount(len(self.arm_list))
@@ -99,16 +99,16 @@ class TaskMonitorPage(QWidget):
                 status = "OFFLINE"
             if gui_state.get_fault(arm_id):
                 status = "FAULT"
-            # 任务与进度
-            task, prog = ("--", 0)
-            if self.task_sim:
-                task, prog = self.task_sim.get_task(arm_id)
+            # 当前任务: BUSY → "分拣物品", 否则 "无"
+            task = "分拣物品" if status == "BUSY" else "无"
+
+            from datetime import datetime
+            ts = datetime.now().strftime("%H:%M:%S")
 
             self.table.setItem(i, 0, QTableWidgetItem(arm_id))
             self.table.setItem(i, 1, QTableWidgetItem(status))
             self.table.setItem(i, 2, QTableWidgetItem(task))
-            self.table.setItem(i, 3, QTableWidgetItem("█" * (prog // 10) + "░" * (10 - prog // 10)))
-            self.table.setItem(i, 4, QTableWidgetItem(f"{prog}%"))
+            self.table.setItem(i, 3, QTableWidgetItem(ts))
 
     def append_log(self, arm_id: str, action: str):
         ts = datetime.now().strftime("%H:%M:%S")

@@ -57,6 +57,10 @@ class _ImmediateFuture:
     def done(self):
         return True
 
+    def add_done_callback(self, cb):
+        # 立即回调（模拟异步完成）
+        cb(self)
+
 
 class _StubClient:
     def __init__(self, service_name=""):
@@ -70,6 +74,61 @@ class _StubClient:
         resp.success = True
         resp.message = ""
         return _ImmediateFuture(resp)
+
+
+# ── Action 桩 ────────────────────────────────────────────────
+class _StubGoalHandle:
+    """模拟 Action Goal Handle"""
+    def __init__(self):
+        self.accepted = True
+
+    def get_result_async(self):
+        return _ImmediateFuture(_StubActionResult())
+
+
+class _StubActionResult:
+    """模拟 Action Result"""
+    class result:
+        success = True
+        error_code = 0
+
+
+class _StubActionFeedback:
+    """模拟 Action Feedback"""
+    class feedback:
+        status = 200
+
+
+class _StubActionSendGoalFuture:
+    """模拟 send_goal_async 的返回值"""
+    def __init__(self):
+        self._goal_handle = _StubGoalHandle()
+        self._feedback_cb = None
+
+    def add_done_callback(self, cb):
+        # 立即回调
+        cb(self)
+
+    def result(self):
+        return self._goal_handle
+
+
+class _StubActionClient:
+    """模拟 ROS 2 ActionClient"""
+    def __init__(self, node=None, action_type=None, action_name=""):
+        self._node = node
+        self._action_name = action_name
+
+    def wait_for_server(self, timeout_sec=3.0):
+        return True
+
+    def send_goal_async(self, goal, feedback_callback=None):
+        _log(f"[Action] 发送目标 -> {self._action_name}: command={getattr(goal, 'command', '?')}")
+        future = _StubActionSendGoalFuture()
+        if feedback_callback:
+            # 模拟一次 feedback
+            feedback_callback(_StubActionFeedback())
+        return future
 
 
 class _SingleThreadedExecutor:
@@ -90,6 +149,16 @@ class _SingleThreadedExecutor:
         pass
 
 
+class _MultiThreadedExecutor(_SingleThreadedExecutor):
+    """多线程执行器桩 — 行为与单线程桩一样。"""
+    pass
+
+
+class _ReentrantCallbackGroup:
+    """可重入回调组桩。"""
+    pass
+
+
 class _Node:
     def __init__(self, name=""):
         self._name = name
@@ -107,6 +176,9 @@ class _Node:
     def create_client(self, *a, **kw):
         service_name = a[0] if a else ""
         return _StubClient(service_name)
+
+    def destroy_subscription(self, sub):
+        pass
 
     def destroy_node(self):
         _log(f"[销毁节点] {self._name}")
@@ -126,6 +198,9 @@ def install_ros_stub():
     rclpy.spin_until_future_complete = lambda *a, **kw: None
     rclpy.executors = types.ModuleType("rclpy.executors")
     rclpy.executors.SingleThreadedExecutor = _SingleThreadedExecutor
+    rclpy.executors.MultiThreadedExecutor = _MultiThreadedExecutor
+    rclpy.callback_groups = types.ModuleType("rclpy.callback_groups")
+    rclpy.callback_groups.ReentrantCallbackGroup = _ReentrantCallbackGroup
     rclpy.node = types.ModuleType("rclpy.node")
     rclpy.node.Node = _Node
     # publisher / client 子模块（status_manager.py 模块级类型注解会引用）
@@ -133,11 +208,16 @@ def install_ros_stub():
     rclpy.publisher.Publisher = type("Publisher", (), {})
     rclpy.client = types.ModuleType("rclpy.client")
     rclpy.client.Client = type("Client", (), {})
+    # action 子模块
+    rclpy.action = types.ModuleType("rclpy.action")
+    rclpy.action.ActionClient = _StubActionClient
     sys.modules["rclpy"] = rclpy
     sys.modules["rclpy.node"] = rclpy.node
     sys.modules["rclpy.executors"] = rclpy.executors
+    sys.modules["rclpy.callback_groups"] = rclpy.callback_groups
     sys.modules["rclpy.publisher"] = rclpy.publisher
     sys.modules["rclpy.client"] = rclpy.client
+    sys.modules["rclpy.action"] = rclpy.action
     rclpy._STUB_MARKER = True
 
     # ---- std_msgs.msg ----
@@ -153,6 +233,73 @@ def install_ros_stub():
     std_srvs.srv.Trigger = _Trigger
     sys.modules["std_srvs"] = std_srvs
     sys.modules["std_srvs.srv"] = std_srvs.srv
+
+    # ---- sensor_msgs.msg (arm_driver 视频/关节接口) ----
+    sensor_msgs = types.ModuleType("sensor_msgs")
+    sensor_msgs.msg = types.ModuleType("sensor_msgs.msg")
+
+    class _JointStateStub:
+        """sensor_msgs.msg.JointState 桩"""
+        def __init__(self):
+            self.header = _HeaderStub()
+            self.name = []
+            self.position = []
+            self.velocity = []
+            self.effort = []
+
+    class _HeaderStub:
+        def __init__(self):
+            self.stamp = _TimeStub()
+            self.frame_id = ""
+
+    class _TimeStub:
+        sec = 0
+        nanosec = 0
+        def to_msg(self): return self
+
+    class _CompressedImageStub:
+        """sensor_msgs.msg.CompressedImage 桩"""
+        def __init__(self):
+            self.header = _HeaderStub()
+            self.format = "jpeg"
+            self.data = b""
+
+    class _ImageStub:
+        """sensor_msgs.msg.Image 桩"""
+        def __init__(self):
+            self.header = _HeaderStub()
+            self.height = 0
+            self.width = 0
+            self.encoding = "bgr8"
+            self.is_bigendian = 0
+            self.step = 0
+            self.data = b""
+
+    sensor_msgs.msg.JointState = _JointStateStub
+    sensor_msgs.msg.CompressedImage = _CompressedImageStub
+    sensor_msgs.msg.Image = _ImageStub
+    sys.modules["sensor_msgs"] = sensor_msgs
+    sys.modules["sensor_msgs.msg"] = sensor_msgs.msg
+
+    # ---- arm_interfaces.action (MainPart arm_driver Action 接口) ----
+    if "arm_interfaces" not in sys.modules:
+        arm_interfaces = types.ModuleType("arm_interfaces")
+        arm_interfaces.action = types.ModuleType("arm_interfaces.action")
+
+        class _ArmCommand:
+            class Goal:
+                command = 0
+
+            class Result:
+                success = True
+                error_code = 0
+
+            class Feedback:
+                status = 200
+
+        arm_interfaces.action.ArmCommand = _ArmCommand
+        sys.modules["arm_interfaces"] = arm_interfaces
+        sys.modules["arm_interfaces.action"] = arm_interfaces.action
 
     _log("已安装 rclpy 兼容桩 - Robot GUI 以演示模式运行（无真实 ROS 2 通信）")
     _inject_sdk_simulation()

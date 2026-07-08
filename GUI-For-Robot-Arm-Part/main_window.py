@@ -20,13 +20,13 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
 
-from .pages.overview_page import OverviewPage
-from .pages.arm_control_page import ArmControlPage
-from .pages.register_page import RegisterPage
-from .pages.task_monitor_page import TaskMonitorPage
-from .pages.settings_page import SettingsPage
-from .style.theme_manager import ThemeManager
-from .widgets.task_simulator import TaskSimulator
+from pages.overview_page import OverviewPage
+from pages.arm_control_page import ArmControlPage
+from pages.register_page import RegisterPage
+from pages.task_monitor_page import TaskMonitorPage
+from pages.settings_page import SettingsPage
+from style.theme_manager import ThemeManager
+from widgets.task_simulator import TaskSimulator
 
 
 # ROS 2 接口（绝对导入，与 demo2 / 现有 interfaces 一致）
@@ -35,33 +35,18 @@ from rclpy.node import Node
 from std_msgs.msg import String
 from SystemStatus.status_manager import StatusManager
 
+# 全面桥接：连接 arm_driver 全部接口（Action / JointState / Video / Registration / Discovery / Ping）
+from interfaces.arm_ros_bridge import ArmRosBridge
+
 
 class RosBridge(QObject):
     """桥接类：ROS2 后台线程 → Qt 主线程跨线程信号"""
-    status_received = pyqtSignal(str, str)  # arm_id, status_str
-
-
-class GuiNode(Node):
-    """GUI ROS 2 节点：为本机机械臂订阅 /{arm_id}/arm_status 状态反馈话题"""
-    def __init__(self, bridge):
-        super().__init__('gui_robot_control_node')
-        self.bridge = bridge
-        self._subs = {}
-
-    def watch_arm(self, arm_id: str):
-        """为指定机械臂创建状态订阅（接口：/{arm_id}/arm_status）"""
-        topic = f'/{arm_id}/arm_status'
-        if arm_id in self._subs:
-            return
-        self._subs[arm_id] = self.create_subscription(
-            String, topic,
-            lambda msg, aid=arm_id: self._on_status(aid, msg.data),
-            10
-        )
-        self.get_logger().info(f"已订阅状态话题: {topic}")
-
-    def _on_status(self, arm_id, status_str):
-        self.bridge.status_received.emit(arm_id, status_str)
+    status_received = pyqtSignal(str, str)        # arm_id, status_str
+    joint_state_received = pyqtSignal(str, list)  # arm_id, joint_positions
+    motion_result_received = pyqtSignal(str, int, bool, int)  # arm_id, command, success, error_code
+    registration_received = pyqtSignal(dict)      # registration_dict
+    discovered_received = pyqtSignal(dict)        # discovered_dict
+    global_arm_status_received = pyqtSignal(str)  # status_str from /global_arm_status
 
 
 class RegisterDialog(QDialog):
@@ -154,7 +139,7 @@ class MainWindow(QMainWindow):
 
     NAV_ITEMS = [
         ("设备总览", "OverviewPage"),
-        ("机械臂控制", "ArmControlPage"),
+        ("机械臂状态", "ArmControlPage"),
         ("设备注册", "RegisterPage"),
         ("任务监控", "TaskMonitorPage"),
         ("系统设置", "SettingsPage"),
@@ -185,25 +170,65 @@ class MainWindow(QMainWindow):
 
     # ---------------- ROS ----------------
     def _init_ros(self):
-        """初始化 ROS 2 节点 + StatusManager + TaskSimulator + 后台 spin 线程"""
+        """初始化 ROS 2 全面桥接 + StatusManager + TaskSimulator + 后台 spin 线程
+
+        ArmRosBridge 连接 arm_driver 全部接口:
+          [Action]   /{arm_id}/execute_arm_motion   — 运动指令 (0-10)
+          [Subscribe] /{arm_id}/arm_status           — 状态反馈
+          [Subscribe] /{arm_id}/joint_states         — 关节状态
+          [Subscribe] /{arm_id}/image_raw/compressed — 视频流
+          [Subscribe] /arm_registration              — 注册广播
+          [Subscribe] /arm_discovered                — 设备发现
+          [Service]   /{arm_id}/ping                 — 心跳 Ping
+        """
         if not rclpy.ok():
             rclpy.init()
         self.bridge = RosBridge()
-        self.node = GuiNode(self.bridge)
+
+        # 创建全面桥接 (内部创建 Node + ActionClient + 订阅 + 后台 spin)
+        self.arm_bridge = ArmRosBridge()
+        self.arm_bridge.start()
+
+        # 获取底层 Node 供 StatusManager 使用
+        self.node = self.arm_bridge.node
         self.status_manager = StatusManager(self.node)
+
         self.task_simulator = TaskSimulator()
         self.task_simulator.start()
-        # 后台 spin 线程
-        self._ros_running = True
-        self._ros_thread = threading.Thread(target=self._spin_loop, daemon=True)
-        self._ros_thread.start()
 
-    def _spin_loop(self):
-        executor = rclpy.executors.SingleThreadedExecutor()
-        executor.add_node(self.node)
-        while rclpy.ok() and self._ros_running:
-            executor.spin_once(timeout_sec=0.01)
-        executor.remove_node(self.node)
+        # 桥接回调 → Qt 信号
+        self._wire_bridge_callbacks()
+
+        self._ros_running = True
+
+    def _wire_bridge_callbacks(self):
+        """将 ArmRosBridge 的回调连接到 Qt 信号，跨线程安全更新 UI。"""
+        # 状态反馈
+        self.arm_bridge.on_status = lambda arm_id, status: \
+            self.bridge.status_received.emit(arm_id, status)
+
+        # 关节状态
+        self.arm_bridge.on_joint_state = lambda arm_id, msg: \
+            self.bridge.joint_state_received.emit(
+                arm_id,
+                list(msg.position) if hasattr(msg, 'position') else []
+            )
+
+        # 运动结果
+        self.arm_bridge.on_motion_result = lambda arm_id, cmd, success, err: \
+            self.bridge.motion_result_received.emit(arm_id, cmd, success, err)
+
+        # 注册广播
+        self.arm_bridge.on_registration = lambda data: \
+            self.bridge.registration_received.emit(data)
+
+        # 发现广播
+        self.arm_bridge.on_discovered = lambda data: \
+            self.bridge.discovered_received.emit(data)
+
+        # 全局在线状态 — 驱动顶栏在线指示灯
+        self.arm_bridge.on_global_arm_status = lambda status: \
+            self.bridge.global_arm_status_received.emit(status)
 
     # ---------------- 本机机械臂 ----------------
     def _is_sim_mode(self) -> bool:
@@ -320,8 +345,8 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         self.stack.setObjectName("ContentArea")
-        self.overview_page = OverviewPage(self.status_manager, self.task_simulator)
-        self.arm_control_page = ArmControlPage(self.status_manager, self.task_simulator)
+        self.overview_page = OverviewPage(self.status_manager, self.task_simulator, arm_bridge=self.arm_bridge)
+        self.arm_control_page = ArmControlPage(self.status_manager, self.task_simulator, arm_bridge=self.arm_bridge)
         self.register_page = RegisterPage()
         self.task_monitor_page = TaskMonitorPage(self.status_manager, self.task_simulator)
         self.settings_page = SettingsPage()
@@ -503,7 +528,53 @@ class MainWindow(QMainWindow):
         self.refresh_all_btn.clicked.connect(self._refresh_all)
         self.register_page.arm_registered.connect(self._on_arm_registered)
         self.settings_page.shutdown_requested.connect(self.close)
+
+        # 桥接信号 — 跨线程更新 UI
+        self.bridge.status_received.connect(self._on_status_received)
+        self.bridge.joint_state_received.connect(self._on_joint_state_received)
+        self.bridge.motion_result_received.connect(self._on_motion_result_received)
+        self.bridge.registration_received.connect(self._on_registration_received)
+        self.bridge.discovered_received.connect(self._on_discovered_received)
+        self.bridge.global_arm_status_received.connect(self._on_global_arm_status_received)
+
         self._arm_panel_signals = []
+
+    def _on_status_received(self, arm_id: str, status: str):
+        """状态反馈回调：更新连接栏"""
+        pass  # _update_status_bar 定时轮询处理
+
+    def _on_joint_state_received(self, arm_id: str, positions: list):
+        """关节状态回调"""
+        if positions:
+            self.conn_arm_status.setToolTip(
+                f"{arm_id} 关节: {[f'{p:.2f}' for p in positions]}"
+            )
+
+    def _on_motion_result_received(self, arm_id: str, command: int, success: bool, error_code: int):
+        """运动指令结果回调"""
+        label = ArmRosBridge.get_motion_label(command)
+        verb = "成功" if success else f"失败 (err={error_code})"
+        self.task_monitor_page.append_log(arm_id, f"运动指令: {label} → {verb}")
+
+    def _on_registration_received(self, data: dict):
+        """注册广播回调"""
+        name = data.get('name', '?')
+        self.task_monitor_page.append_log(name, f"收到注册广播 (serial={data.get('serial_no', '?')})")
+
+    def _on_discovered_received(self, data: dict):
+        """发现广播回调"""
+        name = data.get('name', '?')
+        self.task_monitor_page.append_log(name, f"收到发现广播 (serial={data.get('serial_no', '?')})")
+
+    def _on_global_arm_status_received(self, status: str):
+        """全局在线状态回调 — 收到 /global_arm_status 即表示在线。"""
+        # 能收到消息就表示与下位机连接在线
+        self.online_dot.setProperty("online", "true")
+        self.online_label.setText("在线")
+        self.online_label.setObjectName("StatusOn")
+        for w in (self.online_dot, self.online_label):
+            w.style().unpolish(w)
+            w.style().polish(w)
 
     # ---------------- 行为 ----------------
     def _switch_page(self, index: int):
@@ -512,12 +583,13 @@ class MainWindow(QMainWindow):
         self.lbl_pages.setText(f"当前页: {name}")
 
     def _refresh_all(self):
-        """全局刷新：重新加载本机机械臂信息 → 分发到各页 → 订阅状态话题"""
+        """全局刷新：重新加载本机机械臂信息 → 分发到各页 → 订阅全部 arm_driver 话题"""
         self._load_local_arm()
 
-        # 订阅本机状态话题（接口：/{arm_id}/arm_status）
+        # 订阅本机机械臂的全部 arm_driver 话题
+        # (/{arm_id}/arm_status, /{arm_id}/joint_states, /{arm_id}/image_raw/compressed)
         try:
-            self.node.watch_arm(self._local_arm_id)
+            self.arm_bridge.watch_arm(self._local_arm_id)
         except Exception:
             pass
 
@@ -575,21 +647,17 @@ class MainWindow(QMainWindow):
         self.conn_mqtt_dot.style().unpolish(self.conn_mqtt_dot)
         self.conn_mqtt_dot.style().polish(self.conn_mqtt_dot)
 
-        # 设备在线状态
+        # 设备状态（底部连接栏）
         try:
             status = self.status_manager.get_status(self._local_arm_id, timeout_sec=0.3)
-            online = status in ("ONLINE", "RECOVERY")
-            self.conn_device_dot.setProperty("conn", "on" if online else "off")
-            self.conn_device_label.setText(f"设备: {status}")
-            self.conn_arm_status.setText(f"{self._local_arm_id}: {status}")
-            # 顶栏在线状态
-            self.online_label.setText("在线" if online else "离线")
-            self.online_label.setObjectName("StatusOn" if online else "StatusOff")
-            self.online_dot.setProperty("online", "true" if online else "false")
-            self.online_label.style().unpolish(self.online_label)
-            self.online_label.style().polish(self.online_label)
-            self.online_dot.style().unpolish(self.online_dot)
-            self.online_dot.style().polish(self.online_dot)
+            if status:
+                self.conn_device_dot.setProperty("conn", "on")
+                self.conn_device_label.setText(f"设备: {status}")
+                self.conn_arm_status.setText(f"{self._local_arm_id}: {status}")
+            else:
+                self.conn_device_dot.setProperty("conn", "off")
+                self.conn_device_label.setText("设备: --")
+                self.conn_arm_status.setText(f"{self._local_arm_id}: --")
         except Exception:
             self.conn_device_dot.setProperty("conn", "off")
             self.conn_device_label.setText("设备: 查询失败")
@@ -613,10 +681,10 @@ class MainWindow(QMainWindow):
                 page.stop() if page is self.task_simulator else page.close()
             except Exception:
                 pass
-        # 停止 ROS
+        # 停止 ROS 2 全面桥接
         self._ros_running = False
         try:
-            self.node.destroy_node()
+            self.arm_bridge.stop()
         except Exception:
             pass
         try:

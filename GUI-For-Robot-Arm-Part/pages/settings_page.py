@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 
-from ..style.theme_manager import ThemeManager
+from style.theme_manager import ThemeManager
 
 
 class SettingsPage(QWidget):
@@ -114,10 +114,34 @@ class SettingsPage(QWidget):
   - change_arm_status(node, arm_id, ...)  [函数式: 状态控制]
   - get_arm_status(node, arm_id, ...)     [函数式: 状态查询]
 
-[ ROS 2 话题 / 服务 ]
+[ interfaces/arm_ros_bridge.py ] — ★ 新增：全面桥接 arm_driver
+  - ArmRosBridge (类)                     [main_window.py: 统一管理全部 ROS 2 通信]
+      .start() / .stop()                  [生命周期管理]
+      .watch_arm(arm_id)                  [订阅 arm_status + joint_states + video]
+      .send_motion_command(arm_id, cmd)   [Action 客户端: /{arm_id}/execute_arm_motion]
+      .send_ping(arm_id)                  [服务客户端: /{arm_id}/ping]
+      .is_connected()                     [ROS 2 连接状态检查]
+  - 回调:
+      on_status(arm_id, status_str)       [状态反馈 → Qt signal]
+      on_joint_state(arm_id, msg)         [关节状态 → Qt signal]
+      on_video_frame(arm_id, jpeg_bytes)  [视频帧 → Qt signal]
+      on_registration(data_dict)          [注册广播 → Qt signal]
+      on_discovered(data_dict)            [发现广播 → Qt signal]
+      on_motion_result(arm_id,cmd,ok,err) [运动结果 → Qt signal]
+  - 运动指令常量:
+      CMD_STANDBY_RELEASE=0  CMD_PICK_1-4=1-4  CMD_PLACE_5-8=5-8
+      CMD_RESTORE_INIT=9     CMD_BOW=10
+
+[ ROS 2 话题 / 服务 / Action — arm_driver 全部接口 ]
   - /{arm_id}/arm_status                  [订阅: 状态反馈]
+  - /{arm_id}/joint_states                [订阅: 关节状态] ★新增
+  - /{arm_id}/image_raw/compressed        [订阅: 视频流] ★新增
+  - /arm_registration                     [订阅: 注册广播] ★新增
+  - /arm_discovered                       [订阅: 设备发现] ★新增
   - /{arm_id}/arm_status_control          [发布: 状态控制指令]
   - /{arm_id}/get_arm_status              [服务: 主动查询状态 (std_srvs/Trigger)]
+  - /{arm_id}/ping                        [服务: 心跳 Ping (std_srvs/Trigger)] ★新增
+  - /{arm_id}/execute_arm_motion          [Action: 运动指令 (arm_interfaces/ArmCommand)] ★新增
 
 [ GUI 层模拟 (非后端接口) ]
   - TaskSimulator                         [当前任务与执行进度模拟]
