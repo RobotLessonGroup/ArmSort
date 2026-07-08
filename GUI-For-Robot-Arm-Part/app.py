@@ -43,6 +43,11 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("GUI-For-Robot-Arm-Part")
 
+    # 设置全局较大字体，跟随窗口缩放
+    from PyQt5.QtGui import QFont
+    base_font = QFont("Inter, PingFang SC, Microsoft YaHei UI", 16)
+    app.setFont(base_font)
+
     def excepthook(exc_type, exc_value, tb):
         import traceback
         traceback.print_exception(exc_type, exc_value, tb)
