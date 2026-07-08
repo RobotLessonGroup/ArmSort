@@ -1,0 +1,5 @@
+int32 class_id
+int32 increment
+---
+bool success
+int32 current_count

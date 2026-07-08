@@ -58,6 +58,17 @@ class PlanningControlNode(Node):
                 callback_group=self.callback_group
             )
 
+        # 4. 【新增】：通用字符串指令订阅接口，默认对所有模式开放
+        # 支持格式："指令" 或 "机器人名称 指令"
+        self.cmd_sub = self.create_subscription(
+            String,
+            '/planning_command',
+            self.simple_command_callback,
+            10,
+            callback_group=self.callback_group
+        )
+        self.get_logger().info('已创建简单字符串指令订阅话题: /planning_command')
+
     def get_action_client(self, robot_name):
         """
         根据机器人名称动态获取或创建对应的 ActionClient
@@ -67,7 +78,7 @@ class PlanningControlNode(Node):
             action_topic = f'/{robot_name}/execute_arm_motion'
             self.get_logger().info(f'正在创建并注册指向 [{robot_name}] 的动作客户端，话题为: {action_topic}')
             
-            # 核心修改：将动态创建的 ActionClient 同样绑定到并发回调组中
+            # 核心修改：将动态创建 of ActionClient 同样绑定到并发回调组中
             self.action_clients[robot_name] = ActionClient(
                 self, 
                 ArmCommand, 
@@ -114,6 +125,26 @@ class PlanningControlNode(Node):
                     self.process_and_send_cmd(robot_name, user_cmd)
             except (KeyboardInterrupt, SystemExit):
                 break
+
+    def simple_command_callback(self, msg):
+        """
+        【新增】：处理来自 /planning_command 话题的指令
+        支持通过简单的标准 ROS 2 话题发布工具发送字符串指令
+        """
+        raw_data = msg.data.strip()
+        if not raw_data:
+            return
+        
+        parts = raw_data.split()
+        if len(parts) >= 2:
+            robot_name = parts[0]
+            user_cmd = parts[1]
+        else:
+            robot_name = "default_arm"
+            user_cmd = parts[0]
+            
+        self.get_logger().info(f'【话题接口】收到控制指令 -> 目标机型: {robot_name}, 指令内容: {user_cmd}')
+        self.process_and_send_cmd(robot_name, user_cmd)
 
     def upper_control_callback(self, msg):
         """

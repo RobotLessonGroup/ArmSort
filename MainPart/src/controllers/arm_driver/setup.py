@@ -34,6 +34,8 @@ setup(
             'status_node = arm_driver.status_node:main',
 
             'register_node = arm_driver.register_node:main',
+
+            'statistics_node = arm_driver.statistics_node:main',
         ],
     },
 )

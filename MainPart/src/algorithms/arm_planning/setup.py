@@ -38,6 +38,12 @@ setup(
 
             # 5. 注册上层心跳维持发送端（Ping-Pong 心跳维持）
             'planning_ping_node = arm_planning.planning_ping_node:main',
+
+            # 7. 注册上层规划协调器管理器（多机共享显存 + 多机任务队列 + 多机状态监控）
+            'planning_coordinator_manager = arm_planning.planning_coordinator_manager:main',
+
+            # 8. 统计模块
+            'planning_statistics_node = arm_planning.planning_statistics_node:main',
         ],
     },
 )
