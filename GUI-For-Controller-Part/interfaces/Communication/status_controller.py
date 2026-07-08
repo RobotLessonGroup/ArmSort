@@ -79,7 +79,8 @@ class GlobalStatusController:
         【GUI 查询接口 3】：快速判断指定机械臂是否在线
         """
         arm_data = self.get_arm_status(arm_id)
-        return arm_data.get("connection") == "ONLINE"
+        # MainPart planning_monitor_node 中 connection 值为 "AVAILABLE" / "OFFLINE"
+        return arm_data.get("connection") == "AVAILABLE"
 
     def destroy(self):
         """

@@ -9,3 +9,4 @@ from .Communication.image_controller import get_latest_frame
 from .Communication.image_controller import shutdown_all_image_controllers
 from .Communication.status_controller import GlobalStatusController
 from .YOLO.predict_single_image import load_model, predict_single_image1
+from .YOLO.labels import MODEL_LABELS
