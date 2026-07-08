@@ -1,35 +1,54 @@
 """
-机械臂任务调度页
-
-读取 ~/.smartarm/arm_tasks.yml，支持对任务列表的增删改查。
-参考 MainPart controller_interfaces/arm_tsak_info.py 的任务格式。
+机械臂任务调度页 — 现代卡片式
+读取 ~/.smartarm/arm_tasks.yml，支持增删改查
 """
-import os
-import yaml
-import copy
+import os, yaml, copy
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox,
-    QComboBox, QMessageBox, QTextEdit, QSplitter, QFrame,
+    QComboBox, QMessageBox, QSplitter, QFrame,
     QDialog, QFormLayout, QDialogButtonBox, QSpinBox
 )
+# QSplitter already imported
 from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QFont
 
-
-# 参考 MainPart arm_tsak_info.py: DEFAULT_DIR / DEFAULT_FILE_NAME
 TASK_YAML_PATH = os.path.expanduser("~/.smartarm/arm_tasks.yml")
 
-# 任务字段（参考 MainPart planning_coordinator_node.py 中的 task 结构）
-# typ: str → QLineEdit, int → QSpinBox, "label" → QComboBox (从 YOLO labels 选择)
+# 任务字段写入顺序（与 YAML 展示一致）
+TASK_KEY_ORDER = ["action", "description", "speed", "target_class_id",
+                  "target_item", "target_place", "task_id"]
+
+
+def _reorder_task(task: dict) -> dict:
+    """按 TASK_KEY_ORDER 重排任务字典键顺序"""
+    ordered = {}
+    for key in TASK_KEY_ORDER:
+        if key in task:
+            ordered[key] = task[key]
+    for key in task:
+        if key not in ordered:
+            ordered[key] = task[key]
+    return ordered
+
 TASK_FIELDS = [
-    ("task_id",       "任务ID",       str,     ""),
-    ("action",        "动作",         str,     "pick"),
-    ("target_item",   "目标物品",     str,     ""),
-    ("target_class_id","目标类别",     "label", 0),
-    ("target_place",  "目标仓库位置",  int,     5),
-    ("speed",         "速度",         int,     40),
-    ("description",   "描述",         str,     ""),
+    ("task_id", "任务ID", str, ""),
+    ("action", "动作", str, "pick"),
+    ("target_item", "目标物品", str, ""),
+    ("target_class_id", "目标类别", "label", 0),
+    ("target_place", "目标仓库位置", int, 5),
+    ("speed", "速度", int, 40),
+    ("description", "描述", str, ""),
 ]
+
+TABLE_STYLE = """
+    QTableWidget { background: transparent; border: none; gridline-color: #f5f5f5; font-size: 13px; }
+    QTableWidget::item { padding: 8px 10px; border-bottom: 1px solid #fafafa; }
+    QHeaderView::section { background: #fafafa; color: #8c8c8c; border: none; border-bottom: 1px solid #f0f0f0; padding: 10px 10px; font-size: 12px; font-weight: 600; }
+"""
+CARD_STYLE = """
+    QFrame#TaskCard { background: #ffffff; border: 1px solid #f0f0f0; border-radius: 12px; }
+"""
 
 
 class TaskEditDialog(QDialog):
@@ -47,46 +66,32 @@ class TaskEditDialog(QDialog):
 
     def _build_ui(self):
         from interfaces.YOLO.labels import get_labels, get_label_source
-
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(20, 16, 20, 16)
-
         form = QFormLayout()
         form.setSpacing(10)
-
         self._label_names = get_labels()
         label_source = get_label_source()
-
         for key, label, typ, default in TASK_FIELDS:
             if typ == "label":
-                w = QComboBox()
-                w.setMinimumWidth(200)
+                w = QComboBox(); w.setMinimumWidth(200)
                 for i, name in enumerate(self._label_names):
                     w.addItem(f"[{i}] {name}", i)
                 w.setCurrentIndex(default if isinstance(default, int) else 0)
             elif typ == int:
-                w = QSpinBox()
-                w.setRange(0, 9999)
-                w.setValue(default)
+                w = QSpinBox(); w.setRange(0, 9999); w.setValue(default)
             else:
-                w = QLineEdit()
-                w.setPlaceholderText(str(default) if default else label)
+                w = QLineEdit(); w.setPlaceholderText(str(default) if default else label)
                 if default and typ == str:
                     w.setText(str(default))
             self._widgets[key] = w
             form.addRow(f"{label}:", w)
-
-        # 标签来源提示
         src_hint = QLabel(f"标签来源: {label_source} ({len(self._label_names)} 类)")
-        src_hint.setStyleSheet("color: #6c7086; font-size: 11px; padding: 0 4px;")
+        src_hint.setStyleSheet("color: #8c8c8c; font-size: 11px;")
         form.addRow("", src_hint)
-
         layout.addLayout(form)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
-        )
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -99,11 +104,10 @@ class TaskEditDialog(QDialog):
             w = self._widgets[key]
             if typ == "label":
                 try:
-                    class_id = int(val)
-                    if 0 <= class_id < len(self._label_names):
-                        w.setCurrentIndex(class_id)
+                    cid = int(val)
+                    if 0 <= cid < len(self._label_names):
+                        w.setCurrentIndex(cid)
                 except (ValueError, TypeError):
-                    # val 可能是字符串标签名
                     from interfaces.YOLO.labels import class_id_from_label
                     cid = class_id_from_label(str(val))
                     if cid >= 0:
@@ -121,7 +125,7 @@ class TaskEditDialog(QDialog):
         for key, label, typ, _ in TASK_FIELDS:
             w = self._widgets[key]
             if typ == "label":
-                task[key] = w.currentData()  # class_id int
+                task[key] = w.currentData()
             elif typ == int:
                 task[key] = w.value()
             else:
@@ -130,193 +134,204 @@ class TaskEditDialog(QDialog):
 
 
 class TaskPage(QWidget):
-    """机械臂任务调度：读取 YAML 任务配置，支持增删改查"""
+    """机械臂任务调度"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._all_tasks: dict = {}       # {arm_name: [task_dict, ...]}
+        self._all_tasks: dict = {}
+        self._task_keys: set = set()
         self._current_arm: str = ""
         self._build_ui()
         QTimer.singleShot(500, self.refresh)
 
-    # ================================================================
+    # ══════════════════════════════════════════════════════════
     # UI
-    # ================================================================
+    # ══════════════════════════════════════════════════════════
     def _build_ui(self):
+        self.setStyleSheet("background: #f5f6f9;")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(16)
 
         # 标题
         title = QLabel("机械臂任务调度")
-        title.setObjectName("PageHeader")
+        title.setFont(self._f(22, 700))
+        title.setStyleSheet("color: #262626; background: transparent;")
         layout.addWidget(title)
 
-        desc_layout = QHBoxLayout()
-        desc_layout.setContentsMargins(24, 4, 24, 4)
+        desc_row = QHBoxLayout()
         desc = QLabel(f"任务配置文件 · {TASK_YAML_PATH}")
-        desc.setObjectName("PageDesc")
-        desc_layout.addWidget(desc)
-        desc_layout.addStretch()
-
+        desc.setFont(self._f(13, 400))
+        desc.setStyleSheet("color: #8c8c8c; background: transparent;")
+        desc_row.addWidget(desc)
+        desc_row.addStretch()
         self.file_status = QLabel("")
-        desc_layout.addWidget(self.file_status)
-        layout.addLayout(desc_layout)
+        self.file_status.setFont(self._f(12))
+        desc_row.addWidget(self.file_status)
+        layout.addLayout(desc_row)
 
-        # ---- 工具栏 ----
+        # 工具栏
         toolbar = QHBoxLayout()
-        toolbar.setContentsMargins(24, 8, 24, 8)
-
         toolbar.addWidget(QLabel("选择机械臂:"))
+        toolbar.itemAt(0).widget().setStyleSheet("color: #8c8c8c; font-size: 13px; background: transparent;")
         self.arm_combo = QComboBox()
         self.arm_combo.setMinimumWidth(160)
+        self.arm_combo.setStyleSheet("""
+            QComboBox { background: #ffffff; border: 1px solid #e8e8e8; border-radius: 8px; padding: 6px 10px; font-size: 13px; color: #262626; }
+            QComboBox:focus { border-color: #1890ff; }
+            QComboBox::drop-down { border: none; width: 20px; }
+            QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #e8e8e8; border-radius: 6px; }
+        """)
         self.arm_combo.currentTextChanged.connect(self._on_arm_changed)
         toolbar.addWidget(self.arm_combo)
-
         toolbar.addSpacing(12)
 
-        self.add_btn = QPushButton("➕ 新增任务")
-        self.add_btn.setObjectName("PrimaryBtn")
-        self.add_btn.clicked.connect(self._add_task)
-        toolbar.addWidget(self.add_btn)
-
-        self.edit_btn = QPushButton("✏ 编辑")
-        self.edit_btn.clicked.connect(self._edit_task)
-        self.edit_btn.setEnabled(False)
-        toolbar.addWidget(self.edit_btn)
-
-        self.delete_btn = QPushButton("🗑 删除")
-        self.delete_btn.setObjectName("DangerBtn")
-        self.delete_btn.clicked.connect(self._delete_task)
-        self.delete_btn.setEnabled(False)
-        toolbar.addWidget(self.delete_btn)
+        for text, slot, primary in [("➕ 新增任务", self._add_task, True), ("✏ 编辑", self._edit_task, False), ("🗑 删除", self._delete_task, False)]:
+            btn = QPushButton(text)
+            btn.clicked.connect(slot)
+            if text == "🗑 删除":
+                btn.setStyleSheet("""
+                    QPushButton { background: #fff1f0; color: #f5222d; border: 1px solid #ffa39e; border-radius: 8px; padding: 8px 16px; font-size: 12px; font-weight: 600; }
+                    QPushButton:hover { background: #fff2f0; }
+                """)
+            elif primary:
+                btn.setStyleSheet("""
+                    QPushButton { background: #1890ff; color: #ffffff; border: none; border-radius: 8px; padding: 8px 16px; font-size: 12px; font-weight: 600; }
+                    QPushButton:hover { background: #40a9ff; }
+                """)
+            else:
+                btn.setStyleSheet("""
+                    QPushButton { background: #fafafa; color: #262626; border: 1px solid #e8e8e8; border-radius: 8px; padding: 8px 16px; font-size: 12px; }
+                    QPushButton:hover { border-color: #1890ff; color: #1890ff; }
+                """)
+            if text == "✏ 编辑":
+                self.edit_btn = btn
+                btn.setEnabled(False)
+            elif text == "🗑 删除":
+                self.delete_btn = btn
+                btn.setEnabled(False)
+            toolbar.addWidget(btn)
 
         toolbar.addStretch()
-
         self.refresh_btn = QPushButton("刷新任务")
-        self.refresh_btn.setObjectName("PrimaryBtn")
+        self.refresh_btn.setStyleSheet("""
+            QPushButton { background: #1890ff; color: #ffffff; border: none; border-radius: 8px; padding: 8px 16px; font-size: 12px; font-weight: 600; }
+            QPushButton:hover { background: #40a9ff; }
+        """)
         self.refresh_btn.clicked.connect(self.refresh)
         toolbar.addWidget(self.refresh_btn)
-
         layout.addLayout(toolbar)
 
-        # ---- 主体：左右分栏 ----
+        # 主体
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(6)
+        splitter.setStyleSheet("QSplitter::handle { background: #e8e8e8; border-radius: 2px; }")
+        splitter.setContentsMargins(0, 0, 0, 0)
 
-        # 左侧：任务列表表格
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-
-        table_label = QLabel("任务列表")
-        table_label.setStyleSheet(
-            "color: #00d9ff; font-weight: 600; padding: 4px 0;"
-        )
-        left_layout.addWidget(table_label)
-
+        left_card, lcl = self._make_card("任务列表")
         self.task_table = QTableWidget(0, 5)
-        self.task_table.setHorizontalHeaderLabels(
-            ["任务ID", "动作", "目标物品", "类别ID", "目标位置"]
-        )
+        self.task_table.setHorizontalHeaderLabels(["任务ID", "动作", "目标物品", "目标类别", "目标位置"])
+        self.task_table.setStyleSheet(TABLE_STYLE)
         self.task_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.task_table.verticalHeader().setVisible(False)
         self.task_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.task_table.setShowGrid(False)
         self.task_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.task_table.setAlternatingRowColors(True)
         self.task_table.itemSelectionChanged.connect(self._on_task_selected)
         self.task_table.doubleClicked.connect(lambda _: self._edit_task())
-        left_layout.addWidget(self.task_table, 1)
+        lcl.addWidget(self.task_table, 1)
+        splitter.addWidget(left_card)
 
-        splitter.addWidget(left)
+        # 右侧：任务详情 + 统计概览（垂直可拖拽）
+        v_splitter = QSplitter(Qt.Vertical)
+        v_splitter.setHandleWidth(6)
+        v_splitter.setStyleSheet("QSplitter::handle { background: #e8e8e8; border-radius: 2px; }")
 
-        # 右侧：任务详情 + 统计
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(12, 0, 0, 0)
+        detail_card, dcl = self._make_card("任务详情")
+        self.detail_widget = QWidget()
+        self.detail_widget.setStyleSheet("background: transparent;")
+        self.detail_form = QFormLayout(self.detail_widget)
+        self.detail_form.setSpacing(10)
+        self.detail_form.setContentsMargins(4, 4, 4, 4)
+        self._detail_labels = {}
+        for key, label in [("task_id", "任务ID"), ("action", "动作"), ("target_item", "目标物品"),
+                           ("target_class_id", "目标类别"), ("target_place", "目标位置"),
+                           ("speed", "速度"), ("description", "描述")]:
+            val = QLabel("—")
+            val.setFont(self._f(12))
+            val.setStyleSheet("color: #334155; background: transparent;")
+            val.setWordWrap(True)
+            self._detail_labels[key] = val
+            self.detail_form.addRow(self._make_detail_label(label), val)
+        dcl.addWidget(self.detail_widget, 1)
+        v_splitter.addWidget(detail_card)
 
-        detail_group = QGroupBox("任务详情")
-        detail_v = QVBoxLayout(detail_group)
-        self.detail_text = QTextEdit()
-        self.detail_text.setReadOnly(True)
-        self.detail_text.setStyleSheet(
-            "font-family: Consolas, monospace; font-size: 12px;"
-        )
-        detail_v.addWidget(self.detail_text)
-        right_layout.addWidget(detail_group)
-
-        stats_group = QGroupBox("统计概览")
-        stats_v = QVBoxLayout(stats_group)
+        stats_card, scl = self._make_card("统计概览")
         self.stats_label = QLabel("")
         self.stats_label.setWordWrap(True)
-        self.stats_label.setStyleSheet("font-size: 13px; padding: 4px;")
-        stats_v.addWidget(self.stats_label)
-        right_layout.addWidget(stats_group)
+        self.stats_label.setFont(self._f(13))
+        self.stats_label.setStyleSheet("color: #334155; padding: 4px; background: transparent;")
+        scl.addWidget(self.stats_label, 1)
+        v_splitter.addWidget(stats_card)
+        v_splitter.setSizes([250, 150])
 
-        right_layout.addStretch()
-        splitter.addWidget(right)
-
+        splitter.addWidget(v_splitter)
         splitter.setSizes([500, 300])
         layout.addWidget(splitter, 1)
 
-        # 空态
-        self.empty_label = QLabel(
-            "未读取到任务配置\n请确认 ~/.smartarm/arm_tasks.yml 存在且格式正确"
-        )
-        self.empty_label.setAlignment(Qt.AlignCenter)
-        self.empty_label.setStyleSheet(
-            "color: #6c7086; font-size: 14px; padding: 40px;"
-        )
-        self.empty_label.setVisible(False)
-        layout.addWidget(self.empty_label)
+    def _make_card(self, title_text: str) -> tuple:
+        card = QFrame()
+        card.setObjectName("TaskCard")
+        card.setStyleSheet(CARD_STYLE)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(8)
+        tl = QLabel(title_text)
+        tl.setFont(self._f(14, 600))
+        tl.setStyleSheet("color: #262626; background: transparent; border: none;")
+        cl.addWidget(tl)
+        sep = QFrame(); sep.setFrameShape(QFrame.HLine); sep.setStyleSheet("background: #f0f0f0; max-height: 1px; border: none;")
+        cl.addWidget(sep)
+        return card, cl
 
-    # ================================================================
+    # ══════════════════════════════════════════════════════════
     # 数据加载 & 保存
-    # ================================================================
+    # ══════════════════════════════════════════════════════════
     def refresh(self):
-        """
-        读取 arm_tasks.yml，刷新任务列表。
-        参考 MainPart arm_tsak_info.py: load_all_tasks()
-        """
         if not os.path.exists(TASK_YAML_PATH):
             self.file_status.setText("⚠ 配置文件不存在")
-            self.file_status.setStyleSheet("color: #f38ba8;")
+            self.file_status.setStyleSheet("color: #fa8c16;")
             self._all_tasks = {}
             self._populate_all()
             return
-
         try:
             with open(TASK_YAML_PATH, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
         except Exception as e:
             self.file_status.setText(f"⚠ 解析失败: {e}")
-            self.file_status.setStyleSheet("color: #f38ba8;")
+            self.file_status.setStyleSheet("color: #f5222d;")
             self._all_tasks = {}
             self._populate_all()
             return
 
-        # 过滤：只取值是 list 的键（任务列表），排除 arm 配置块
         tasks_by_arm = {}
+        task_keys = set()
         for key, val in data.items():
-            if isinstance(val, list):
+            if isinstance(val, list) and all(isinstance(item, dict) for item in val):
                 tasks_by_arm[key] = val
-
+                task_keys.add(key)
         self._all_tasks = tasks_by_arm
+        self._task_keys = task_keys
 
         total_tasks = sum(len(v) for v in tasks_by_arm.values())
         arm_count = len(tasks_by_arm)
         from datetime import datetime
         ts = datetime.fromtimestamp(os.path.getmtime(TASK_YAML_PATH)).strftime("%H:%M:%S")
         self.file_status.setText(f"● {arm_count} 台 · {total_tasks} 个任务 · {ts}")
-        self.file_status.setStyleSheet("color: #a6e3a1;")
-
+        self.file_status.setStyleSheet("color: #52c41a;")
         self._populate_all()
 
     def _save_to_yaml(self):
-        """
-        将 self._all_tasks 写回 YAML 文件。
-        合并已有的非任务配置（如 arm 定义），只覆盖任务列表部分。
-        """
-        # 先读取现有文件，保留非任务配置
         existing = {}
         if os.path.exists(TASK_YAML_PATH):
             try:
@@ -326,20 +341,18 @@ class TaskPage(QWidget):
                 existing = {}
         if not isinstance(existing, dict):
             existing = {}
-
-        # 覆盖任务列表键
+        for key in self._task_keys:
+            existing.pop(key, None)
+        new_keys = set()
         for arm_name, tasks in self._all_tasks.items():
-            existing[arm_name] = tasks
-
-        # 确保目录存在
+            existing[arm_name] = [_reorder_task(t) for t in tasks]
+            new_keys.add(arm_name)
+        self._task_keys = new_keys
         os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
-
         with open(TASK_YAML_PATH, "w", encoding="utf-8") as f:
-            yaml.safe_dump(existing, f, default_flow_style=False,
-                           allow_unicode=True, sort_keys=False)
+            yaml.safe_dump(existing, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
     def _populate_all(self):
-        """填充 arm_combo + task_table + stats"""
         current = self.arm_combo.currentText()
         self.arm_combo.blockSignals(True)
         self.arm_combo.clear()
@@ -351,31 +364,19 @@ class TaskPage(QWidget):
         else:
             self.arm_combo.addItem("(无任务)")
         self.arm_combo.blockSignals(False)
-
-        has_data = len(self._all_tasks) > 0
-        self.task_table.setVisible(has_data)
-        self.empty_label.setVisible(not has_data)
-
-        if has_data:
+        if self._all_tasks:
             self._current_arm = self.arm_combo.currentText()
             self._populate_task_table()
         else:
             self.task_table.setRowCount(0)
-            self.detail_text.clear()
+            self._clear_detail()
             self.stats_label.setText("")
             self._set_crud_enabled(False)
 
     def _populate_task_table(self):
         from interfaces.YOLO.labels import get_label
-
         arm = self._current_arm
         tasks = self._all_tasks.get(arm, [])
-
-        # 更新表头
-        self.task_table.setHorizontalHeaderLabels(
-            ["任务ID", "动作", "目标物品", "目标类别", "目标位置"]
-        )
-
         self.task_table.setRowCount(len(tasks))
         for i, task in enumerate(tasks):
             tid = str(task.get("task_id", i))
@@ -387,56 +388,54 @@ class TaskPage(QWidget):
                 cid = -1
             class_display = f"[{cid}] {get_label(cid)}" if cid >= 0 else str(task.get("target_class_id", "-"))
             place = str(task.get("target_place", "-"))
-
-            self.task_table.setItem(i, 0, QTableWidgetItem(tid))
-            self.task_table.setItem(i, 1, QTableWidgetItem(action))
-            self.task_table.setItem(i, 2, QTableWidgetItem(target))
-            self.task_table.setItem(i, 3, QTableWidgetItem(class_display))
-            self.task_table.setItem(i, 4, QTableWidgetItem(place))
-
-        # 统计
+            for col, val in enumerate([tid, action, target, class_display, place]):
+                self.task_table.setItem(i, col, QTableWidgetItem(val))
         total = len(tasks)
         actions = set(str(t.get("action", "")) for t in tasks)
         classes = set(str(t.get("target_class_id", "")) for t in tasks)
-        self.stats_label.setText(
-            f"任务总数: {total}\n"
-            f"动作类型: {', '.join(a for a in actions if a) or '-'}\n"
-            f"目标类别: {', '.join(c for c in classes if c) or '-'}"
-        )
+        self.stats_label.setText(f"任务总数: {total}\n动作类型: {', '.join(a for a in actions if a) or '-'}\n目标类别: {', '.join(c for c in classes if c) or '-'}")
 
-    # ================================================================
+    # ══════════════════════════════════════════════════════════
     # 交互
-    # ================================================================
+    # ══════════════════════════════════════════════════════════
     def _on_arm_changed(self, name: str):
         if name == "(无任务)" or not name:
             return
         self._current_arm = name
         self._populate_task_table()
-        self.detail_text.clear()
+        self._clear_detail()
+
+    def _make_detail_label(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setFont(self._f(12, 400))
+        lbl.setStyleSheet("color: #8c8c8c; background: transparent;")
+        return lbl
 
     def _on_task_selected(self):
-        """选中某行时展示详情并启用编辑/删除按钮"""
         arm = self._current_arm
         tasks = self._all_tasks.get(arm, [])
         rows = self.task_table.selectionModel().selectedRows()
-
         if not rows or not tasks:
-            self.detail_text.clear()
-            self._set_crud_enabled(False)
-            return
-
+            self._clear_detail(); self._set_crud_enabled(False); return
         row = rows[0].row()
         if row >= len(tasks):
-            self.detail_text.clear()
-            self._set_crud_enabled(False)
-            return
-
+            self._clear_detail(); self._set_crud_enabled(False); return
         task = tasks[row]
-        import json
-        self.detail_text.setPlainText(
-            json.dumps(task, indent=2, ensure_ascii=False)
-        )
+        from interfaces.YOLO.labels import get_label
+        for key in self._detail_labels:
+            val = task.get(key, "—")
+            if key == "target_class_id":
+                try:
+                    cid = int(val)
+                    val = f"[{cid}] {get_label(cid)}" if cid >= 0 else str(val)
+                except (ValueError, TypeError):
+                    pass
+            self._detail_labels[key].setText(str(val) if val is not None else "—")
         self._set_crud_enabled(True)
+
+    def _clear_detail(self):
+        for lbl in self._detail_labels.values():
+            lbl.setText("—")
 
     def _set_crud_enabled(self, enabled: bool):
         self.edit_btn.setEnabled(enabled)
@@ -446,97 +445,65 @@ class TaskPage(QWidget):
         rows = self.task_table.selectionModel().selectedRows()
         return rows[0].row() if rows else -1
 
-    # ---- 新增 ----
     def _add_task(self):
         arm = self._current_arm
         if not arm or arm == "(无任务)":
-            QMessageBox.warning(self, "提示", "请先选择一个机械臂。")
-            return
-
-        current_count = len(self._all_tasks.get(arm, []))
-        if current_count >= 4:
-            QMessageBox.warning(
-                self, "超出限制",
-                f"机械臂 {arm} 已有 {current_count} 个任务（上限 4 个）。\n"
-                "请先删除不需要的任务后再添加。"
-            )
-            return
-
+            QMessageBox.warning(self, "提示", "请先选择一个机械臂。"); return
+        if len(self._all_tasks.get(arm, [])) >= 4:
+            QMessageBox.warning(self, "超出限制", f"机械臂 {arm} 已有 4 个任务（上限）。"); return
         dlg = TaskEditDialog(self)
         if dlg.exec_() != QDialog.Accepted:
             return
-
         new_task = dlg.get_task()
         if not new_task.get("task_id"):
-            QMessageBox.warning(self, "提示", "任务ID 不能为空。")
-            return
-
+            QMessageBox.warning(self, "提示", "任务ID 不能为空。"); return
         if arm not in self._all_tasks:
             self._all_tasks[arm] = []
         self._all_tasks[arm].append(new_task)
+        self._save_to_yaml(); self.refresh()
 
-        self._save_to_yaml()
-        self.refresh()
-
-    # ---- 编辑 ----
     def _edit_task(self):
         arm = self._current_arm
         row = self._selected_row()
         if row < 0 or not arm:
             return
-
         tasks = self._all_tasks.get(arm, [])
         if row >= len(tasks):
             return
-
-        old_task = tasks[row]
-        dlg = TaskEditDialog(self, task=old_task)
+        dlg = TaskEditDialog(self, task=tasks[row])
         if dlg.exec_() != QDialog.Accepted:
             return
-
         updated = dlg.get_task()
         if not updated.get("task_id"):
-            QMessageBox.warning(self, "提示", "任务ID 不能为空。")
-            return
-
+            QMessageBox.warning(self, "提示", "任务ID 不能为空。"); return
         tasks[row] = updated
-        self._save_to_yaml()
-        self.refresh()
+        self._save_to_yaml(); self.refresh()
 
-    # ---- 删除 ----
     def _delete_task(self):
         arm = self._current_arm
         row = self._selected_row()
         if row < 0 or not arm:
             return
-
         tasks = self._all_tasks.get(arm, [])
         if row >= len(tasks):
             return
-
-        task = tasks[row]
-        tid = task.get("task_id", f"#{row}")
-
-        ret = QMessageBox.question(
-            self, "确认删除",
-            f"确定要删除任务 [{tid}] 吗？\n此操作不可撤销。",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
-        )
+        tid = tasks[row].get("task_id", f"#{row}")
+        ret = QMessageBox.question(self, "确认删除", f"确定要删除任务 [{tid}] 吗？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ret != QMessageBox.Yes:
             return
-
         del tasks[row]
         if not tasks:
             del self._all_tasks[arm]
+        self._save_to_yaml(); self.refresh()
 
-        self._save_to_yaml()
-        self.refresh()
-
-    # ================================================================
-    # 外部接口
-    # ================================================================
     def set_arm_list(self, arm_list: list):
         self.refresh()
+
+    # ══════════════════════════════════════════════════════════
+    def _f(self, size, weight=400):
+        f = QFont("Inter, PingFang SC, Microsoft YaHei UI", size)
+        f.setWeight(weight)
+        return f
 
     def close(self):
         pass

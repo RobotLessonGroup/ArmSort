@@ -31,7 +31,7 @@ if os.path.exists(_stub_path):
     _stub_mod.install_ros_stub()
 
 from PyQt5.QtWidgets import QApplication
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from main_window import MainWindow
 
 
@@ -40,8 +40,9 @@ def main():
     # 在 QApplication 创建前再次清除（此时所有 import 已完成，cv2 已加载）
     _fix_cv2_qt_conflict()
 
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    for attr in ('AA_EnableHighDpiScaling', 'AA_UseHighDpiPixmaps'):
+        if hasattr(Qt, attr):
+            QApplication.setAttribute(getattr(Qt, attr), True)
 
     app = QApplication(sys.argv)
     app.setApplicationName("GUI-For-Controller-Part")
