@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QSizePolicy,
     QPushButton, QListWidget, QListWidgetItem, QDialog,
     QLineEdit, QComboBox, QFormLayout, QDialogButtonBox,
-    QSplitter, QMessageBox, QScrollArea
+    QSplitter, QMessageBox, QScrollArea, QCheckBox
 )
 from PyQt5.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, pyqtProperty, QSize
 from PyQt5.QtGui import QFont, QColor
@@ -115,7 +115,27 @@ class TaskReassignPerTaskDialog(QDialog):
                 pass
 
         self._tasks = all_tasks.get(self._arm_id, [])
-        self._target_arms = sorted([a for a in all_tasks.keys() if a != self._arm_id])
+        # 获取在线臂集合（用于标注）
+        online_arms = set()
+        parent = self.parent()
+        if parent and hasattr(parent, 'status_ctrl') and parent.status_ctrl:
+            try:
+                for aid, d in parent.status_ctrl.get_all_statuses().items():
+                    if d.get("connection") == "AVAILABLE":
+                        online_arms.add(aid)
+            except Exception:
+                pass
+
+        # 构建目标臂列表并标注活跃任务数+在线状态
+        target_info = []
+        for a in sorted(all_tasks.keys()):
+            if a == self._arm_id:
+                continue
+            task_list = all_tasks.get(a, [])
+            active_cnt = sum(1 for t in task_list if t.get("active", True))
+            target_info.append((a, active_cnt, a in online_arms))
+        self._target_arms_info = target_info  # [(name, active_count, is_online), ...]
+        self._target_arms = [a for a, _, _ in target_info]
 
         if not self._target_arms:
             empty = QLabel("没有其他可用机械臂")
@@ -142,7 +162,10 @@ class TaskReassignPerTaskDialog(QDialog):
             rl.itemAt(rl.count()-1).widget().setStyleSheet("color: #8c8c8c; background: transparent;")
 
             combo = QComboBox()
-            combo.addItems(self._target_arms)
+            for name, active_cnt, is_online in self._target_arms_info:
+                free = 4 - active_cnt
+                online_mark = "🟢" if is_online else "🔴"
+                combo.addItem(f"{online_mark} {name} （活跃 {active_cnt}/4，空闲 {max(0, free)}）", name)
             combo.setStyleSheet("""
                 QComboBox { background: #ffffff; border: 1px solid #e8e8e8; border-radius: 6px; padding: 4px 8px; font-size: 12px; }
             """)
@@ -167,25 +190,52 @@ class TaskReassignPerTaskDialog(QDialog):
         if not isinstance(existing, dict):
             existing = {}
 
+        # 确保所有现有任务都有 active 字段（兼容旧数据）
+        for arm_tasks in existing.values():
+            if isinstance(arm_tasks, list):
+                for t in arm_tasks:
+                    if isinstance(t, dict) and "active" not in t:
+                        t["active"] = True
+
         # 按目标分组
         reassign_map = {}  # target → [task, ...]
         for i, task in enumerate(self._tasks):
             if i < len(self._combos):
-                target = self._combos[i].currentText()
+                target = self._combos[i].currentData()
             else:
-                target = self._target_arms[0]
+                target = self._target_arms[0] if self._target_arms else ""
+            if not target:
+                continue
             if target not in reassign_map:
                 reassign_map[target] = []
             reassign_map[target].append(task)
 
+        # 检查每个目标臂的容量，必要时提示停用
+        from pages.task_page import _reorder_task
+        for target, incoming_tasks in reassign_map.items():
+            target_current = existing.get(target, [])
+            target_active = sum(1 for t in target_current if t.get("active", True))
+            incoming_count = len(incoming_tasks)
+            if target_active + incoming_count > 4:
+                excess = target_active + incoming_count - 4
+                to_deactivate = self._select_tasks_to_deactivate(
+                    target_current, target, excess, self
+                )
+                if to_deactivate is None:
+                    return  # 用户取消
+                for idx in to_deactivate:
+                    if 0 <= idx < len(target_current):
+                        target_current[idx]["active"] = False
+
         # 移除源 arm 的任务
         existing.pop(self._arm_id, None)
 
-        # 添加到目标 arm
-        from pages.task_page import _reorder_task
+        # 添加到目标 arm，设为活跃
         for target, tasks in reassign_map.items():
             if target not in existing:
                 existing[target] = []
+            for t in tasks:
+                t["active"] = True
             existing[target].extend([_reorder_task(t) for t in tasks])
 
         os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
@@ -201,6 +251,91 @@ class TaskReassignPerTaskDialog(QDialog):
         f.setWeight(w)
         return f
 
+    @staticmethod
+    def _select_tasks_to_deactivate(tasks: list, target_arm: str, needed: int, parent=None) -> list:
+        """弹出对话框让用户选择要停用的活跃任务。
+        返回被选中停用的任务索引列表，若用户取消则返回 None。"""
+        active_tasks = [(i, t) for i, t in enumerate(tasks) if t.get("active", True)]
+        if len(active_tasks) < needed:
+            needed = len(active_tasks)
+
+        dlg = QDialog(parent)
+        dlg.setWindowTitle(f"选择要停用的任务 — {target_arm}")
+        dlg.setMinimumSize(500, 320)
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(12)
+        layout.setContentsMargins(20, 16, 20, 16)
+
+        hint = QLabel(f"⚠ {target_arm} 已有 4 个活跃任务，需要停用至少 {needed} 个以腾出位置。\n请勾选要停用的任务：")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #d46b08; font-size: 13px; padding: 8px; background: #fff7e6; border-radius: 8px;")
+        layout.addWidget(hint)
+
+        table = QTableWidget(len(active_tasks), 2)
+        table.setHorizontalHeaderLabels(["任务ID", "动作"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setMaximumHeight(200)
+        checkboxes = []
+        for row, (idx, task) in enumerate(active_tasks):
+            tid = str(task.get("task_id", f"#{idx}"))
+            action = str(task.get("action", "-"))
+            table.setItem(row, 0, QTableWidgetItem(tid))
+            table.setItem(row, 1, QTableWidgetItem(action))
+            # 添加复选框
+            cb_item = QTableWidgetItem("")
+            cb_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            cb_item.setCheckState(Qt.Unchecked)
+            # 用 cellWidget 方式不行，改用另一种方式
+        # 改用 QListWidget + checkboxes
+        layout.removeWidget(table)
+        table.deleteLater()
+
+        from PyQt5.QtWidgets import QCheckBox
+        cb_widget = QWidget()
+        cb_layout = QVBoxLayout(cb_widget)
+        cb_layout.setSpacing(4)
+        cb_layout.setContentsMargins(0, 0, 0, 0)
+        checkboxes = []
+        for i, (idx, task) in enumerate(active_tasks):
+            tid = str(task.get("task_id", f"#{idx}"))
+            action = str(task.get("action", "-"))
+            cb = QCheckBox(f"任务 [{tid}] — {action}")
+            cb.setStyleSheet("font-size: 12px; color: #334155;")
+            cb_layout.addWidget(cb)
+            checkboxes.append((cb, idx))
+        cb_widget.setStyleSheet("background: #fafafa; border: 1px solid #f0f0f0; border-radius: 8px; padding: 8px;")
+        layout.addWidget(cb_widget, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(12)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setStyleSheet("background: transparent; color: #8c8c8c; border: 1px solid #e8e8e8; border-radius: 8px; padding: 10px 20px;")
+        cancel_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addStretch()
+        confirm_btn = QPushButton(f"停用选中（需≥{needed}）")
+        confirm_btn.setStyleSheet("background: #fa8c16; color: #ffffff; border: none; border-radius: 8px; padding: 10px 20px; font-weight: 600;")
+        btn_row.addWidget(confirm_btn)
+        layout.addLayout(btn_row)
+
+        selected_indices = []
+
+        def on_confirm():
+            selected = [idx for cb, idx in checkboxes if cb.isChecked()]
+            if len(selected) < needed:
+                QMessageBox.warning(dlg, "提示", f"请至少选择 {needed} 个任务停用。")
+                return
+            selected_indices.extend(selected)
+            dlg.accept()
+
+        confirm_btn.clicked.connect(on_confirm)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        return selected_indices
+
 
 # ══════════════════════════════════════════════════════════════
 # 总览页
@@ -212,6 +347,11 @@ class OverviewPage(QWidget):
         self.status_ctrl = None
         self._ignored_arms: set = set()
         self._prev_statuses: dict = {}  # arm_id → connection 状态 (用于检测状态变化)
+        self._auto_reassigned_arms: set = set()  # 已自动重分配的离线臂
+        # 流水线空闲检测
+        self._pipeline_idle: bool = False  # 当前是否判定为空闲
+        self._idle_first_check: dict | None = None  # 第一次检测快照 {arm_id: connection, ...}
+        self._idle_check_pending: bool = False  # 是否正在等待3秒确认
 
         self._build_ui()
         self._start_timer()
@@ -229,7 +369,20 @@ class OverviewPage(QWidget):
     # UI 构建
     # ══════════════════════════════════════════════════════════
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        # 外层布局：只放一个 QScrollArea
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        # 内容容器
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(20)
 
@@ -251,7 +404,13 @@ class OverviewPage(QWidget):
         h_splitter.setSizes([600, 300])
         v_splitter.setSizes([200, 200])
 
+        # 确保卡片有足够的最小高度
+        h_splitter.setMinimumHeight(300)
+
         layout.addWidget(h_splitter, 1)
+
+        scroll.setWidget(content)
+        outer_layout.addWidget(scroll)
 
     def _build_page_header(self) -> QWidget:
         c = QWidget()
@@ -261,6 +420,15 @@ class OverviewPage(QWidget):
         s = QLabel("·"); s.setFont(self._f(14, 400)); s.setStyleSheet("color: #bfbfbf; padding: 0 8px; background: transparent;")
         st = QLabel("实时状态 · 离线机械臂 · 未注册机械臂"); st.setFont(self._f(13, 400)); st.setStyleSheet("color: #8c8c8c; background: transparent;")
         h.addWidget(t); h.addWidget(s); h.addWidget(st); h.addStretch()
+
+        # 流水线状态概览
+        self._pipeline_status_label = QLabel("流水线: 运行中")
+        self._pipeline_status_label.setFont(self._f(12, 600))
+        self._pipeline_status_label.setStyleSheet(
+            "color: #8c8c8c; background: #fafafa; border: 1px solid #f0f0f0; "
+            "border-radius: 8px; padding: 6px 14px;"
+        )
+        h.addWidget(self._pipeline_status_label)
         return c
 
     def _make_card(self, title_text: str) -> tuple:
@@ -351,12 +519,17 @@ class OverviewPage(QWidget):
 
         rl.addStretch()
 
-        btn = QPushButton("重分配任务")
+        is_auto = arm_id in self._auto_reassigned_arms
+        btn_text = "调整自动安排" if is_auto else "重分配任务"
+        btn = QPushButton(btn_text)
         btn.setStyleSheet("""
             QPushButton { background: #1890ff; color: #ffffff; border: none; border-radius: 6px; padding: 6px 12px; font-size: 11px; font-weight: 600; }
             QPushButton:hover { background: #40a9ff; }
         """)
-        btn.clicked.connect(lambda checked, aid=arm_id: self._on_reassign_tasks(aid))
+        if is_auto:
+            btn.clicked.connect(lambda checked, aid=arm_id: self._on_adjust_auto_reassign(aid))
+        else:
+            btn.clicked.connect(lambda checked, aid=arm_id: self._on_reassign_tasks(aid))
         rl.addWidget(btn)
 
         return row
@@ -487,9 +660,110 @@ class OverviewPage(QWidget):
 
     def _refresh(self):
         self._check_status_alerts()
+        self._check_pipeline_idle()
         self._refresh_status_table()
         self._refresh_stats()
         self._refresh_unregistered()
+
+    def _check_pipeline_idle(self):
+        """检测流水线是否空闲：只关注 BUSY / AVAILABLE 的臂，忽略其他状态。
+        若所有关注臂均为 AVAILABLE 且 3 秒后仍一致则判定为空闲。"""
+        if not self.status_ctrl:
+            return
+
+        try:
+            all_status = self.status_ctrl.get_all_statuses()
+        except Exception:
+            return
+
+        if not all_status:
+            self._reset_idle_state()
+            return
+
+        # 只看 BUSY 和 AVAILABLE，忽略其他
+        relevant = {
+            aid: d.get("connection")
+            for aid, d in all_status.items()
+            if d.get("connection") in ("AVAILABLE", "BUSY")
+        }
+
+        if not relevant:
+            self._reset_idle_state()
+            return
+
+        all_available = all(v == "AVAILABLE" for v in relevant.values())
+
+        if not all_available:
+            self._reset_idle_state()
+            return
+
+        # 已经判定为空闲且状态未变 → 保持空闲
+        if self._pipeline_idle:
+            return
+
+        # 所有关注臂都是 AVAILABLE → 开始/继续 3 秒确认流程
+        if not self._idle_check_pending:
+            self._idle_first_check = relevant
+            self._idle_check_pending = True
+            self._update_pipeline_label("confirming")
+            QTimer.singleShot(3000, self._on_idle_check_timeout)
+
+    def _on_idle_check_timeout(self):
+        """3 秒后回调：再次检测，若与第一次一致则判定空闲。"""
+        if not self._idle_check_pending:
+            return
+
+        try:
+            all_status = self.status_ctrl.get_all_statuses() if self.status_ctrl else {}
+        except Exception:
+            all_status = {}
+
+        relevant = {
+            aid: d.get("connection")
+            for aid, d in all_status.items()
+            if d.get("connection") in ("AVAILABLE", "BUSY")
+        }
+        first_snapshot = self._idle_first_check or {}
+
+        # 比较两次快照：关注臂集合相同且全部 AVAILABLE
+        if relevant and relevant == first_snapshot:
+            all_available = all(v == "AVAILABLE" for v in relevant.values())
+            if all_available:
+                self._pipeline_idle = True
+                self._update_pipeline_label("idle")
+                self._idle_check_pending = False
+                return
+
+        self._reset_idle_state()
+
+    def _reset_idle_state(self):
+        """重置空闲检测状态"""
+        self._pipeline_idle = False
+        self._idle_first_check = None
+        self._idle_check_pending = False
+        self._update_pipeline_label("running")
+
+    def _update_pipeline_label(self, state: str = "running"):
+        """更新流水线状态标签。
+        state: "running" → 运行中 | "confirming" → 确认中… | "idle" → 空闲"""
+        if state == "idle":
+            self._pipeline_status_label.setText("流水线: 空闲")
+            self._pipeline_status_label.setStyleSheet(
+                "color: #389e0d; background: #f6ffed; border: 1px solid #b7eb8f; "
+                "border-radius: 8px; padding: 6px 14px;"
+            )
+        elif state == "confirming":
+            self._pipeline_status_label.setText("流水线: 确认中…")
+            self._pipeline_status_label.setStyleSheet(
+                "color: #d46b08; background: #fff7e6; border: 1px solid #ffd591; "
+                "border-radius: 8px; padding: 6px 14px;"
+            )
+        else:
+            self._pipeline_status_label.setText("流水线: 运行中")
+            self._pipeline_status_label.setStyleSheet(
+                "color: #8c8c8c; background: #fafafa; border: 1px solid #f0f0f0; "
+                "border-radius: 8px; padding: 6px 14px;"
+            )
 
     def _check_status_alerts(self):
         """检测状态变化：当机械臂从 AVAILABLE 变为故障/离线状态时弹出提示。
@@ -552,17 +826,30 @@ class OverviewPage(QWidget):
         self._offline_list.clear()
 
         offline_arms = {}  # arm_id → connection status
+        online_arms = set()
         if self.status_ctrl:
             try:
                 for aid, d in self.status_ctrl.get_all_statuses().items():
                     conn = d.get("connection", "OFFLINE")
                     arm_status = d.get("arm_status", "")
                     raw = arm_status.strip().lower()
+                    if conn == "AVAILABLE":
+                        online_arms.add(aid)
                     # 不在线且非忙碌 → 视为离线/异常
                     if conn != "AVAILABLE" and raw != "busy":
                         offline_arms[aid] = conn
             except Exception:
                 pass
+
+        # 清除已恢复在线的臂的自动重分配记录
+        for aid in list(self._auto_reassigned_arms):
+            if aid in online_arms:
+                self._auto_reassigned_arms.discard(aid)
+
+        # 对未自动重分配的离线臂尝试自动分配
+        for arm_id in sorted(offline_arms.keys()):
+            if arm_id not in self._auto_reassigned_arms:
+                self._auto_reassign_if_possible(arm_id)
 
         if not offline_arms:
             self._offline_list.setVisible(False)
@@ -579,9 +866,139 @@ class OverviewPage(QWidget):
             self._offline_list.addItem(item)
             self._offline_list.setItemWidget(item, self._build_offline_row(arm_id, conn))
 
+    def _auto_reassign_if_possible(self, arm_id: str):
+        """自动将离线机械臂的活跃任务分配至有空闲位的其他臂。
+        仅填充空闲位（<4个活跃任务），不替代已有活跃任务。
+        成功后将该臂加入 _auto_reassigned_arms。"""
+        # 1. 读取 YAML
+        all_tasks = {}
+        if os.path.exists(TASK_YAML_PATH):
+            try:
+                with open(TASK_YAML_PATH, "r") as f:
+                    all_tasks = yaml.safe_load(f) or {}
+            except Exception:
+                return
+        if not isinstance(all_tasks, dict):
+            return
+
+        # 确保所有任务都有 active 字段（兼容旧数据）
+        for arm_tasks_list in all_tasks.values():
+            if isinstance(arm_tasks_list, list):
+                for t in arm_tasks_list:
+                    if isinstance(t, dict) and "active" not in t:
+                        t["active"] = True
+
+        arm_tasks = all_tasks.get(arm_id, [])
+        if not isinstance(arm_tasks, list) or not arm_tasks:
+            return  # 该臂无任务
+
+        # 只取活跃任务
+        active_tasks = [t for t in arm_tasks if t.get("active", True)]
+        if not active_tasks:
+            return
+
+        # 获取在线机械臂集合
+        online_arms = set()
+        if self.status_ctrl:
+            try:
+                for aid, d in self.status_ctrl.get_all_statuses().items():
+                    if d.get("connection") == "AVAILABLE":
+                        online_arms.add(aid)
+            except Exception:
+                pass
+
+        # 读取离线臂的型号（从 YAML _config_ 条目）
+        offline_arm_type = None
+        config_key = f"_config_{arm_id}"
+        if config_key in all_tasks:
+            cfg = all_tasks.get(config_key, {})
+            if isinstance(cfg, dict):
+                offline_arm_type = cfg.get("types_of_robotic_arms", "").strip()
+        # 如果 YAML 配置中没有，尝试从全局状态中读取
+        if not offline_arm_type and self.status_ctrl:
+            try:
+                arm_data = self.status_ctrl.get_all_statuses().get(arm_id, {})
+                offline_arm_type = arm_data.get("types_of_robotic_arms", "").strip()
+            except Exception:
+                pass
+
+        # 找有空闲位、在线、且同型号的其他臂（活跃任务数 < 4）
+        available = []  # [(arm_name, free_slots), ...]
+        for aid, task_list in all_tasks.items():
+            if aid == arm_id or not isinstance(task_list, list):
+                continue
+            if aid.startswith("_config_"):
+                continue  # 跳过配置条目
+            if aid not in online_arms:
+                continue  # 只分配给在线臂
+            # 型号匹配检查
+            if offline_arm_type:
+                target_type = None
+                target_config_key = f"_config_{aid}"
+                if target_config_key in all_tasks:
+                    target_cfg = all_tasks.get(target_config_key, {})
+                    if isinstance(target_cfg, dict):
+                        target_type = target_cfg.get("types_of_robotic_arms", "").strip()
+                if not target_type and self.status_ctrl:
+                    try:
+                        arm_data = self.status_ctrl.get_all_statuses().get(aid, {})
+                        target_type = arm_data.get("types_of_robotic_arms", "").strip()
+                    except Exception:
+                        pass
+                if target_type and target_type != offline_arm_type:
+                    continue  # 型号不匹配，跳过
+            active_count = sum(1 for t in task_list if t.get("active", True))
+            free = 4 - active_count
+            if free > 0:
+                available.append([aid, free])
+
+        if not available:
+            return  # 无空闲位
+
+        total_free = sum(slots for _, slots in available)
+        tasks_to_move = active_tasks[:total_free]  # 能放多少放多少
+        if not tasks_to_move:
+            return
+
+        # 2. 轮询分配
+        from pages.task_page import _reorder_task
+        moved_ids = {t.get("task_id") for t in tasks_to_move}
+        arm_idx = 0
+        for task in tasks_to_move:
+            while arm_idx < len(available) and available[arm_idx][1] <= 0:
+                arm_idx += 1
+            if arm_idx >= len(available):
+                break
+            target = available[arm_idx][0]
+            if target not in all_tasks:
+                all_tasks[target] = []
+            all_tasks[target].append(_reorder_task(task))
+            available[arm_idx][1] -= 1
+            arm_idx = (arm_idx + 1) % len(available)
+
+        # 移除已分配的任务
+        all_tasks[arm_id] = [t for t in arm_tasks if t.get("task_id") not in moved_ids]
+        if not all_tasks[arm_id]:
+            all_tasks.pop(arm_id, None)
+
+        # 3. 保存
+        os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
+        with open(TASK_YAML_PATH, "w", encoding="utf-8") as f:
+            yaml.safe_dump(all_tasks, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+
+        self._auto_reassigned_arms.add(arm_id)
+
     def _on_reassign_tasks(self, arm_id: str):
         """打开按任务重分配弹窗"""
         dlg = TaskReassignPerTaskDialog(arm_id, self)
+        if dlg.exec_():
+            self._auto_reassigned_arms.discard(arm_id)
+            self._refresh_stats()
+
+    def _on_adjust_auto_reassign(self, arm_id: str):
+        """调整自动安排 → 打开手动重分配弹窗进行微调"""
+        dlg = TaskReassignPerTaskDialog(arm_id, self)
+        dlg.setWindowTitle(f"调整自动安排 — {arm_id}")
         if dlg.exec_():
             self._refresh_stats()
 

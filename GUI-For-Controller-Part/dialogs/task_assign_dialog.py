@@ -148,6 +148,10 @@ class TaskAssignDialog(QDialog):
             existing = {}
 
         from pages.task_page import _reorder_task
+        # 确保新任务有 active 字段
+        for t in self._tasks:
+            if "active" not in t:
+                t["active"] = True
         existing[self._arm_name] = [_reorder_task(t) for t in self._tasks]
 
         os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
