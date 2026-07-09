@@ -783,6 +783,19 @@ class PlanningCoordinatorNode(Node):
                     self.get_logger().info("【任务监控】未获取到有效的任务列表。")
                 return
 
+            # 过滤掉 active 为 false 的任务，只保留 active 为 true 的任务（未设置 active 字段的默认为 true）
+            active_tasks = [t for t in tasks if t.get('active', True)]
+            skipped_count = len(tasks) - len(active_tasks)
+            if skipped_count > 0:
+                skipped_ids = [t.get('task_id', 'unknown') for t in tasks if not t.get('active', True)]
+                self.get_logger().info(f"【任务过滤】已跳过 {skipped_count} 个 inactive 任务: {skipped_ids}")
+            tasks = active_tasks
+
+            if not tasks:
+                if self._frame_count % 30 == 0:
+                    self.get_logger().info("【任务监控】所有任务均被标记为 inactive，无有效任务。")
+                return
+
             # 检测任务链重置（任务配置变更时，清空已完成记录）
             current_task_ids = [t.get('task_id') for t in tasks if t.get('task_id') is not None]
             if self._last_task_ids != current_task_ids:
