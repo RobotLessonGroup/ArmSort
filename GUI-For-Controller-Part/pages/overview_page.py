@@ -784,10 +784,13 @@ class OverviewPage(QWidget):
             raw = arm_status.strip().upper()
             prev = self._prev_statuses.get(arm_id)
             # 刚启动时跳过（prev 为空），BUSY 不告警
-            if prev is not None and prev == "AVAILABLE" and (conn in FAULT_STATES or raw in FAULT_STATES or conn == "OFFLINE"):
-                QTimer.singleShot(100, lambda aid=arm_id, s=arm_status:
-                    QMessageBox.warning(self, "机械臂故障",
-                        f"⚠ 机械臂 [{aid}] 状态异常！\n\n当前状态: {s}\n\n请前往总览页查看详情。"))
+            if prev is not None and prev == "AVAILABLE":
+                if raw == "BUSY" or conn == "BUSY":
+                    pass  # BUSY 是正常工作状态，不告警
+                elif conn in FAULT_STATES or raw in FAULT_STATES or conn == "OFFLINE":
+                    QTimer.singleShot(100, lambda aid=arm_id, s=arm_status:
+                        QMessageBox.warning(self, "机械臂故障",
+                            f"⚠ 机械臂 [{aid}] 状态异常！\n\n当前状态: {s}\n\n请前往总览页查看详情。"))
             self._prev_statuses[arm_id] = conn
 
         # 清理不在线的旧记录
