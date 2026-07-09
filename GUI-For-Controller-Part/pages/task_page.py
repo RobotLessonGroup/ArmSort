@@ -38,7 +38,7 @@ TASK_FIELDS = [
     ("action", "动作", str, "pick"),
     ("target_item", "目标物品", str, ""),
     ("target_class_id", "目标类别", "label", 0),
-    ("target_place", "目标仓库位置", int, 5),
+    ("target_place", "目标仓库位置", "place", 5),
     ("speed", "速度", int, 40),
     ("description", "描述", str, ""),
     ("active", "活跃", bool, True),
@@ -62,10 +62,15 @@ class TaskEditDialog(QDialog):
         self.setWindowTitle("编辑任务" if task else "新增任务")
         self.setMinimumWidth(420)
         self._task = task
+        self._is_new = task is None
         self._widgets = {}
+        # 新任务自动生成 task_id
+        if task is None:
+            from datetime import datetime
+            auto_id = f"task_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            task = {"task_id": auto_id, "action": "pick", "speed": 40, "active": True}
         self._build_ui()
-        if task:
-            self._load_task(task)
+        self._load_task(task)
 
     def _build_ui(self):
         from interfaces.YOLO.labels import get_labels, get_label_source
@@ -82,6 +87,11 @@ class TaskEditDialog(QDialog):
                 for i, name in enumerate(self._label_names):
                     w.addItem(f"[{i}] {name}", i)
                 w.setCurrentIndex(default if isinstance(default, int) else 0)
+            elif typ == "place":
+                w = QComboBox(); w.setMinimumWidth(120)
+                for p in [5, 6, 7, 8]:
+                    w.addItem(f"仓库槽位 {p}", p)
+                w.setCurrentIndex(0)
             elif typ == int:
                 w = QSpinBox(); w.setRange(0, 9999); w.setValue(default)
             elif typ == bool:
@@ -94,7 +104,12 @@ class TaskEditDialog(QDialog):
                 if default and typ == str:
                     w.setText(str(default))
             self._widgets[key] = w
-            form.addRow(f"{label}:", w)
+            row_label = f"{label}:"
+            if key == "task_id":
+                w.setReadOnly(True)
+                w.setStyleSheet("QLineEdit { background: #f5f5f5; color: #8c8c8c; border: 1px solid #e8e8e8; border-radius: 6px; padding: 6px 10px; }")
+                row_label = f"{label} (自动):"
+            form.addRow(row_label, w)
         src_hint = QLabel(f"标签来源: {label_source} ({len(self._label_names)} 类)")
         src_hint.setStyleSheet("color: #8c8c8c; font-size: 11px;")
         form.addRow("", src_hint)
@@ -106,13 +121,15 @@ class TaskEditDialog(QDialog):
 
     def _load_task(self, task: dict):
         for key, label, typ, _ in TASK_FIELDS:
-            val = task.get(key, task.get(label, ""))
+            val = task.get(key)
             if val is None:
-                val = "" if typ == str else 0
-            w = self._widgets[key]
+                val = "" if typ == str else (0 if typ == int else False)
+            w = self._widgets.get(key)
+            if w is None:
+                continue
             if typ == "label":
                 try:
-                    cid = int(val)
+                    cid = int(val) if val != "" else 0
                     if 0 <= cid < len(self._label_names):
                         w.setCurrentIndex(cid)
                 except (ValueError, TypeError):
@@ -120,6 +137,14 @@ class TaskEditDialog(QDialog):
                     cid = class_id_from_label(str(val))
                     if cid >= 0:
                         w.setCurrentIndex(cid)
+            elif typ == "place":
+                try:
+                    p = int(val)
+                    idx = w.findData(p)
+                    if idx >= 0:
+                        w.setCurrentIndex(idx)
+                except (ValueError, TypeError):
+                    pass
             elif typ == int:
                 try:
                     w.setValue(int(val))
@@ -133,13 +158,18 @@ class TaskEditDialog(QDialog):
                 else:
                     w.setCurrentIndex(0 if val else 1)
             else:
-                w.setText(str(val))
+                w.setText(str(val) if val else "")
 
     def get_task(self) -> dict:
-        task = {}
+        # 从原始任务复制，保留运行时字段（如 position）
+        task = dict(self._task) if self._task else {}
         for key, label, typ, _ in TASK_FIELDS:
-            w = self._widgets[key]
+            w = self._widgets.get(key)
+            if w is None:
+                continue
             if typ == "label":
+                task[key] = w.currentData()
+            elif typ == "place":
                 task[key] = w.currentData()
             elif typ == int:
                 task[key] = w.value()
@@ -353,22 +383,28 @@ class TaskPage(QWidget):
         self._populate_all()
 
     def _save_to_yaml(self):
+        """直接保存 self._all_tasks 到 YAML 文件"""
+        # 读取现有文件，保留非任务列表的配置项
         existing = {}
         if os.path.exists(TASK_YAML_PATH):
             try:
                 with open(TASK_YAML_PATH, "r", encoding="utf-8") as f:
                     existing = yaml.safe_load(f) or {}
             except Exception:
-                existing = {}
+                pass
         if not isinstance(existing, dict):
             existing = {}
-        for key in self._task_keys:
-            existing.pop(key, None)
-        new_keys = set()
+
+        # 移除所有旧的任务列表条目（值是 list 的键）
+        old_task_keys = [k for k, v in existing.items() if isinstance(v, list)]
+        for k in old_task_keys:
+            existing.pop(k, None)
+
+        # 写入当前所有任务
         for arm_name, tasks in self._all_tasks.items():
-            existing[arm_name] = [_reorder_task(t) for t in tasks]
-            new_keys.add(arm_name)
-        self._task_keys = new_keys
+            if tasks:  # 只写入非空列表
+                existing[arm_name] = [_reorder_task(t) for t in tasks]
+
         os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
         with open(TASK_YAML_PATH, "w", encoding="utf-8") as f:
             yaml.safe_dump(existing, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
@@ -506,7 +542,8 @@ class TaskPage(QWidget):
         if arm not in self._all_tasks:
             self._all_tasks[arm] = []
         self._all_tasks[arm].append(new_task)
-        self._save_to_yaml(); self.refresh()
+        self._save_to_yaml()
+        self._populate_task_table()
 
     def _ask_deactivate(self, tasks: list, arm_name: str, needed: int):
         """弹出对话框让用户选择要停用的活跃任务。返回选中索引列表或 None（取消）。"""
@@ -575,14 +612,21 @@ class TaskPage(QWidget):
         tasks = self._all_tasks.get(arm, [])
         if row >= len(tasks):
             return
-        dlg = TaskEditDialog(self, task=tasks[row])
+        old_task = tasks[row]
+        dlg = TaskEditDialog(self, task=old_task)
         if dlg.exec_() != QDialog.Accepted:
             return
         updated = dlg.get_task()
         if not updated.get("task_id"):
             QMessageBox.warning(self, "提示", "任务ID 不能为空。"); return
-        tasks[row] = updated
-        self._save_to_yaml(); self.refresh()
+        # 直接修改内存中的任务
+        old_task.clear()
+        old_task.update(updated)
+        # 保存到文件
+        self._save_to_yaml()
+        # 从内存刷新显示（不从文件重读，避免覆盖）
+        self._populate_task_table()
+        self._on_task_selected()  # 刷新详情面板
 
     def _delete_task(self):
         arm = self._current_arm
@@ -599,7 +643,9 @@ class TaskPage(QWidget):
         del tasks[row]
         if not tasks:
             del self._all_tasks[arm]
-        self._save_to_yaml(); self.refresh()
+        self._save_to_yaml()
+        self._populate_task_table()
+        self._clear_detail()
 
     def _toggle_active(self):
         """切换选中任务的活跃状态"""
@@ -622,7 +668,7 @@ class TaskPage(QWidget):
                 return
             task["active"] = True
         self._save_to_yaml()
-        self.refresh()
+        self._populate_task_table()
 
     def set_arm_list(self, arm_list: list):
         self.refresh()
