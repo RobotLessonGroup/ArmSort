@@ -29,7 +29,8 @@ from interfaces.Communication.status_controller import GlobalStatusController
 class DevicePage(QWidget):
     """设备管理：列出已注册机械臂、查看详情、设置当前机械臂"""
 
-    arm_selected = pyqtSignal(str)  # 当用户选择某台机械臂时发出
+    arm_selected = pyqtSignal(str)       # 当用户选择某台机械臂时发出
+    monitor_requested = pyqtSignal(str)  # 请求跳转到实时监控页 (arm_name)
     _topic_data_ready = pyqtSignal(dict)  # 内部：ROS 线程 → GUI 线程安全传递数据
 
     def __init__(self, parent=None):
@@ -342,6 +343,13 @@ class DevicePage(QWidget):
         ctrl_layout.addWidget(release_btn)
         layout.addWidget(ctrl_group)
 
+        # 查看实时监控按钮
+        monitor_btn = QPushButton("📹 查看实时监控")
+        monitor_btn.setObjectName("PrimaryBtn")
+        monitor_btn.setMinimumHeight(40)
+        monitor_btn.clicked.connect(lambda: self._goto_monitor(arm_name, dialog))
+        layout.addWidget(monitor_btn)
+
         # 关闭按钮
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(dialog.accept)
@@ -414,6 +422,11 @@ class DevicePage(QWidget):
         finally:
             if need_shutdown:
                 rclpy.shutdown()
+
+    def _goto_monitor(self, arm_name: str, dialog: QDialog):
+        """跳转到实时监控页"""
+        dialog.accept()
+        self.monitor_requested.emit(arm_name)
 
     def _select_arm(self, sn: str):
         """选择机械臂，通知主窗口切换"""

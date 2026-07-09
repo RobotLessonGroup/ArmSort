@@ -89,6 +89,13 @@ QFrame#StatusCard {
     border-radius: 8px;
     padding: 12px;
 }
+/* 总览卡片 */
+QFrame#OverviewCard {
+    background-color: #ffffff;
+    border: 1px solid #f0f0f0;
+    border-radius: 12px;
+}
+
 QFrame#StatusCard[online="true"] {
     border-left: 3px solid #38a169;
 }
