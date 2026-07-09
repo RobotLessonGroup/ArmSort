@@ -50,22 +50,17 @@ class RosBridge(QObject):
 
 
 class RegisterDialog(QDialog):
-    """启动时的模态设备注册对话框
-    - 强制用户完成首次注册生成 ~/.smartarm/arm_info.yml
-    - 用户取消时会发出 cancelled 信号，主窗口据此提示
-    """
-    cancelled = pyqtSignal()
+    """强制设备注册对话框 — 必须注册才能继续"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("首次启动 - 设备注册")
+        self.setWindowTitle("首次启动 - 必须注册设备")
         self.setObjectName("RegisterDialog")
         self.resize(560, 520)
+        self.setMinimumSize(480, 400)
         self.setModal(True)
         self._registered_ok = False
         self._build_ui()
-        # 拦截关闭按钮
-        self.setWindowFlag(Qt.WindowCloseButtonHint, True)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -81,54 +76,22 @@ class RegisterDialog(QDialog):
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
-        # 嵌入 RegisterPage
         self.register_page = RegisterPage(self)
         layout.addWidget(self.register_page, 1)
 
-        # 底部按钮
-        bottom = QHBoxLayout()
-        bottom.setContentsMargins(24, 8, 24, 16)
-        bottom.setSpacing(10)
-        self.cancel_btn = QPushButton("稍后注册")
-        self.cancel_btn.setObjectName("DangerBtn")
-        self.cancel_btn.clicked.connect(self._on_cancel)
-        bottom.addStretch()
-        bottom.addWidget(self.cancel_btn)
-        layout.addLayout(bottom)
-
-        # 监听 RegisterPage 注册成功事件，自动关闭对话框
+        # 监听注册成功 → 自动关闭
         self.register_page.arm_registered.connect(self._on_registered)
 
     def _on_registered(self, arm_name: str):
-        """注册成功：标记后关闭"""
         self._registered_ok = True
         self.accept()
 
-    def _on_cancel(self):
-        """用户取消：询问确认"""
-        ret = QMessageBox.question(
-            self, "确认", "未完成注册将无法使用机械臂控制功能，确认要稍后注册吗？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
-        )
-        if ret == QMessageBox.Yes:
-            self._registered_ok = False
-            self.cancelled.emit()
-            self.reject()
-
     def closeEvent(self, event):
-        """拦截窗口关闭按钮"""
+        """关闭窗口 = 放弃注册 = reject"""
         if self._registered_ok:
             event.accept()
-            return
-        ret = QMessageBox.question(
-            self, "确认", "未完成注册将无法使用机械臂控制功能，确认退出吗？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
-        )
-        if ret == QMessageBox.Yes:
-            self.cancelled.emit()
-            event.accept()
         else:
-            event.ignore()
+            event.accept()  # 接受关闭，由 MainWindow 循环处理
 
     def is_registered(self) -> bool:
         return self._registered_ok
@@ -147,26 +110,43 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        # ROS 2 初始化
-        self._init_ros()
-        # 本机机械臂信息（仅一台）
         self._local_arm_id = "--"
         self._local_arm_info = {}
-        self._load_local_arm()
-        # UI
-        self.setWindowTitle(f"机械臂控制端 - {self._local_arm_id}")
+        self.arm_bridge = None
+        self.node = None
+        self.status_manager = None
+        self._ros_running = False
         self.resize(1280, 800)
-        self.setMinimumSize(1100, 720)
+        self.setMinimumSize(800, 600)
+
+        # ★ 强制注册：无配置文件则弹出注册窗口，不注册不允许继续
+        while not self._is_sim_mode() and not self._has_local_config():
+            dialog = RegisterDialog(self)
+            dialog.exec_()
+            if dialog.is_registered():
+                break
+            # 拒绝退出 → 重新弹出注册窗口
+            ret = QMessageBox.question(
+                self, "必须注册",
+                "未完成设备注册将无法使用机械臂控制功能。\n\n"
+                "是否退出程序？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if ret == QMessageBox.Yes:
+                QApplication.quit()
+                return
+
+        self._load_local_arm()
+        # 只有有配置或模拟模式才启动 ROS
+        if self._has_local_config() or self._is_sim_mode():
+            self._init_ros()
+        self.setWindowTitle(f"机械臂控制端 - {self._local_arm_id}")
         self._build_ui()
         self._wire_signals()
         self._load_style()
         self._init_status_timer()
-        # 初始刷新（确保各页面初始化完成时有数据）
         self._refresh_all()
-        # 启动后延迟再刷新一次（等待后台线程稳定）
         QTimer.singleShot(500, self._refresh_all)
-        # 启动时检测配置文件，不存在则弹模态注册对话框
-        QTimer.singleShot(800, self._check_initial_config)
 
     # ---------------- ROS ----------------
     def _init_ros(self):
@@ -250,39 +230,6 @@ class MainWindow(QMainWindow):
             return True
         return os.path.exists(self._local_config_path())
 
-    def _check_initial_config(self):
-        """启动时检查配置：文件不存在则弹出注册对话框
-        模拟模式下直接跳过
-        """
-        if self._is_sim_mode():
-            return  # 模拟模式不强制注册
-
-        if self._has_local_config():
-            return  # 配置已存在，正常启动
-
-        # 弹出模态注册对话框
-        dialog = RegisterDialog(self)
-        dialog.cancelled.connect(self._on_register_cancelled)
-        result = dialog.exec_()
-
-        if dialog.is_registered():
-            # 注册成功 → 重新加载本机信息
-            self._load_local_arm()
-            self.setWindowTitle(f"机械臂控制端 - {self._local_arm_id}")
-            self.arm_name_label.setText(self._local_arm_id)
-            # 重新刷新所有页面
-            self._refresh_all()
-        # 否则用户取消，保持当前状态（页面会显示"未检测到"）
-
-    def _on_register_cancelled(self):
-        """用户取消首次注册：弹提示（不强制退出，给用户后续重试机会）"""
-        QMessageBox.information(
-            self, "提示",
-            "已跳过首次注册。\n\n"
-            "你仍可在「设备注册」页随时生成配置文件。\n"
-            "在生成配置之前，本机机械臂控制功能将不可用。"
-        )
-
     def _load_local_arm(self):
         """读取本机机械臂信息（Robot Part 仅控制本机，无法看到其他机械臂）"""
         # 尝试从本机配置读取
@@ -316,11 +263,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        # 兜底
-        self._local_arm_id = "Arm_A"
-        self._local_arm_info = {
-            "name": "Arm_A", "serial_no": "--", "type": "--", "model": "--"
-        }
+        # 无配置且非模拟 → 不假设任何机械臂
+        self._local_arm_id = "--"
+        self._local_arm_info = {"name": "--", "serial_no": "--", "type": "--", "model": "--"}
 
     def _get_arm_list(self):
         """返回本机机械臂列表（始终只有一台）"""
@@ -372,7 +317,7 @@ class MainWindow(QMainWindow):
     def _build_top_bar(self) -> QWidget:
         top = QFrame()
         top.setObjectName("TopBar")
-        top.setFixedHeight(56)
+        top.setFixedHeight(72)
         layout = QHBoxLayout(top)
         layout.setContentsMargins(20, 0, 20, 0)
         layout.setSpacing(16)
@@ -648,6 +593,8 @@ class MainWindow(QMainWindow):
         self.conn_mqtt_dot.style().polish(self.conn_mqtt_dot)
 
         # 设备状态（底部连接栏）
+        if self.status_manager is None:
+            return
         try:
             status = self.status_manager.get_status(self._local_arm_id, timeout_sec=0.3)
             if status:
