@@ -405,6 +405,12 @@ class PlanningCoordinatorNode(Node):
             except queue.Empty:
                 continue
 
+            # =========================================================================
+            # [修复点] 安全赋空：确保环境变量隔离重置，避免 locals() 在新循环内保持着上一次的值
+            # =========================================================================
+            task_dict = None
+            is_visual_trigger = False
+
             try:
                 # 解包：增加传入任务本身的字典数据，使工作线程在流转时明确感知当前操作的具体任务属性
                 pick_pos, place_pos, is_visual_trigger, task_dict = task_data
@@ -536,10 +542,10 @@ class PlanningCoordinatorNode(Node):
 
             finally:
                 # =========================================================================
-                # 无论正常执行还是报错跳出，都必须安全清空状态，否则将出现永远不扫码！
+                # [修复点] 安全清空机制：无论正常执行还是报错，确保队列状态正确释放，防止假死锁卡死
                 # =========================================================================
                 try:
-                    if 'is_visual_trigger' in locals() and is_visual_trigger and task_dict:
+                    if is_visual_trigger and task_dict:
                         task_id = task_dict.get('task_id', 'unknown')
                         self.completed_task_ids.add(task_id)
                         self.get_logger().info(f"【任务完成】子任务 [{task_id}] 抓放、回位流程结束（或已异常中断），已记录。")
@@ -552,8 +558,8 @@ class PlanningCoordinatorNode(Node):
                         arm_status_msg.data = "1"
                         self.arm_status_control_pub.publish(arm_status_msg)
                         self.get_logger().info("【任务完成】已发布 AVAILABLE 重置信号。")
-                except Exception:
-                    pass
+                except Exception as ex:
+                    self.get_logger().error(f"【异常恢复失败】清理任务完成状态时出错: {ex}")
 
                 self.task_queue.task_done()
                 self.active_running_task = None  # 务必置空，放行下一次图像扫描
@@ -602,8 +608,7 @@ class PlanningCoordinatorNode(Node):
 
     def is_in_target_place(self, slot_id, detected_class_id, tasks):
         """
-        自适应检测。基于任务中的放置目的地（target_place），判断当前检测到的物体是否已经正确放置在该位置。
-        这避免了对于特定物体在 1, 2, 3, 4 初始槽位上的硬编码映射。
+        自适应检测。基于任务中的放置目的地判断是否被放置。
         """
         if not tasks:
             return False
@@ -803,28 +808,41 @@ class PlanningCoordinatorNode(Node):
                 self.completed_task_ids.clear()
                 self._last_task_ids = current_task_ids
 
-            # 筛选出当前还未被执行的子任务
-            # 【修复点】：仅检查配置合法的有效任务，跳过无效配置项带来的重置死锁
             valid_tasks = [t for t in tasks if t.get('target_class_id') is not None]
             uncompleted_tasks = [t for t in valid_tasks if t.get('task_id') not in self.completed_task_ids]
 
             # =========================================================================
-            # 修正：支持任务链自动循环重复（“任务是可重复的”）
-            # 当配置文件中的所有抓放任务已全部顺序执行完毕时，自动重置已完成集合，准备开始下一轮循环。
+            # [修复点] 前置扫描与卡链提前容错重置机制：
+            # 解决因少放置个别 yaml 里配了但实际没有的物体导致的全局死锁阻塞！
             # =========================================================================
+            with self.model_lock:
+                results = predict_single_image1(
+                    cv_image, self.model, min_area=min_area_val, conf_threshold=conf_thresh_val
+                )
+            detected_classes = {int(obj['class_id']) for obj in results}
+
             if not uncompleted_tasks and valid_tasks:
                 self.get_logger().info(
                     f"【任务重置】所有指定的 {len(valid_tasks)} 个任务已全部顺序执行完成。规划器已自动重置任务链，准备开启下一轮循环..."
                 )
                 self.completed_task_ids.clear()
-                # 重新载入完整的任务，使当前图像帧可以立即进行扫描和任务配对
                 uncompleted_tasks = [t for t in valid_tasks]
-
-            # 1. 扫描分类区的所有任务目标并记录下来
-            with self.model_lock:
-                results = predict_single_image1(
-                    cv_image, self.model, min_area=min_area_val, conf_threshold=conf_thresh_val
-                )
+            
+            elif uncompleted_tasks and valid_tasks:
+                # 判定是否存在无法匹配剩余任务，却能匹配已完成任务的情况，以防卡链死锁
+                uncompleted_interest_classes = {int(t.get('target_class_id')) for t in uncompleted_tasks if t.get('target_class_id') is not None}
+                has_uncompleted = any(c in uncompleted_interest_classes for c in detected_classes)
+                
+                completed_tasks = [t for t in valid_tasks if t.get('task_id') in self.completed_task_ids]
+                completed_interest_classes = {int(t.get('target_class_id')) for t in completed_tasks if t.get('target_class_id') is not None}
+                has_completed = any(c in completed_interest_classes for c in detected_classes)
+                
+                if has_completed and not has_uncompleted:
+                    self.get_logger().warn(
+                        "【容错跳转】检测到已完成任务的目标再次出现，且无当前等待中的任务目标！判定为新一轮投放，提前强行重置任务链！"
+                    )
+                    self.completed_task_ids.clear()
+                    uncompleted_tasks = [t for t in valid_tasks]
 
             # 整理出所有感兴趣的未完成任务类别
             interest_classes = set()
@@ -858,9 +876,7 @@ class PlanningCoordinatorNode(Node):
                     })
 
             # =========================================================================
-            # 相同物体时的象限优先级排序：
-            # 对于同一个类别的多个检测到的物体，按照其所在槽位的优先级（权重）进行排序
-            # 优先级数值（权重）越小，排得越靠前（例如 Slot 1 优于 Slot 2 优于 Slot 3 ...）
+            # 相同物体时的象限优先级排序
             # =========================================================================
             slot_priorities = self.get_parameter('slot_priority').value
             for c_id in grouped_detected:
@@ -868,9 +884,6 @@ class PlanningCoordinatorNode(Node):
 
             # =========================================================================
             # 2. 依次遍历未完成任务列表，将检测到的现货进行配对
-            # 由于按 uncompleted_tasks 的顺序遍历（其本身就是 arm_task.yml 列表的优先级），
-            # 故任务注入时的首要优先级完全是由 arm_task.yml 决定的，而无需做全局槽位重排。
-            # 如果出现相同物体，则更先执行的任务会配对前面已经排好序的（高优先级象限）物体，完美兼顾两条规则！
             # =========================================================================
             class_ptr = defaultdict(int)
             tasks_to_queue = []
