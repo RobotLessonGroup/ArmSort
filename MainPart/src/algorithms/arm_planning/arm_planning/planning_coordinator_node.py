@@ -147,12 +147,12 @@ class PlanningCoordinatorNode(Node):
         self.latest_arm_status = "OFFLINE"  # 默认状态初始化为离线状态
         self.arm_status_sub = self.create_subscription(
             String,
-            f'/{self.arm_id}/get_arm_status',
+            f'/{self.arm_id}/arm_status',
             self.arm_status_callback,
             10,
             callback_group=self.callback_group
         )
-        self.get_logger().info(f'已订阅机械臂状态获取话题: /{self.arm_id}/get_arm_status')
+        self.get_logger().info(f'已订阅机械臂状态话题: /{self.arm_id}/arm_status')
 
         # 10. 创建发布者
         self.command_pub = self.create_publisher(
@@ -184,8 +184,28 @@ class PlanningCoordinatorNode(Node):
         """
         更新机械臂实时状态信息的回调函数
         """
+        status_received = msg.data.strip()
         with self.status_lock:
-            self.latest_arm_status = msg.data.strip()
+            old_status = self.latest_arm_status
+            self.latest_arm_status = status_received
+
+        if status_received != old_status:
+            self.get_logger().info(
+                f"【状态订阅调试】收到状态更新: 从 '{old_status}' 变更为 '{status_received}'"
+            )
+
+        # STOP 急停联动：清空队列并重置状态机
+        if status_received.upper() in ["STOP", "STOPPED", "ESTOP"]:
+            self.get_logger().warn("【联动复位】检测到 STOP 状态，正在清空后台任务队列并重置规划器状态...")
+            while not self.task_queue.empty():
+                try:
+                    self.task_queue.get_nowait()
+                    self.task_queue.task_done()
+                except queue.Empty:
+                    break
+            self.active_running_task = None
+            self.current_task_status = "IDLE"
+            self.state = "IDLE"
 
     def send_action_goal_sync(self, cmd_id):
         """
@@ -263,7 +283,7 @@ class PlanningCoordinatorNode(Node):
                 with self.status_lock:
                     current_status = self.latest_arm_status
                 
-                if current_status == "AVAILABLE":
+                if current_status in ["AVAILABLE", "BUSY"] and current_status not in ["STOP", "STOPPED", "ESTOP"]:
                     self.get_logger().info(f"【状态检查】机械臂状态确认: AVAILABLE。准备开始执行动作。")
                     break
                 else:
@@ -324,8 +344,22 @@ class PlanningCoordinatorNode(Node):
             self.get_logger().info("【队列处理】第三步动作完成，等待以确保机械臂完全离开视野...")
             time.sleep(3.0)
 
+            # =========================================================================
+            # 核心修正：直接在工作线程中完成单个子任务的流程结算，重置各状态位。
+            # 这避开了工作线程已置空 active_running_task，而图像线程未接收到 COMPLETED 的竞态挂起。
+            # =========================================================================
             if is_visual_trigger:
-                self.current_task_status = "COMPLETED"
+                task_id = task_dict.get('task_id', 'unknown')
+                self.completed_task_ids.add(task_id)
+                self.get_logger().info(f"【任务完成】子任务 [{task_id}] 抓放、回位流程执行完毕，已记录。")
+                self.current_task_status = "IDLE"
+                self.state = "IDLE"
+
+                # 无条件重置机械臂状态为 AVAILABLE
+                arm_status_msg = String()
+                arm_status_msg.data = "1"
+                self.arm_status_control_pub.publish(arm_status_msg)
+                self.get_logger().info("【任务完成】已发布 AVAILABLE 重置信号。")
 
             self.get_logger().info(f"【队列处理】子任务 [{task_dict.get('task_id')}] 抓放、回位流程结束。")
             self.task_queue.task_done()
@@ -483,24 +517,22 @@ class PlanningCoordinatorNode(Node):
 
                 self.current_task_status = "VERIFIED"
 
-            elif self.current_task_status == "COMPLETED":
-                # 单个子任务在队列中执行完成，将其记为已完成
-                self.completed_task_ids.add(task_id)
-                self.get_logger().info(f"【任务完成】子任务 [{task_id}] 的三步抓放流程执行完毕，已记录。")
-                
-                # 重置内部工作状态，准备交由下一帧的 IDLE 逻辑检查队列状态
-                self.current_task_status = "IDLE"
-                self.state = "IDLE"
-
-                # 重置机械臂状态为 "ONLINE" (对应代号 "1")
-                arm_status_msg = String()
-                arm_status_msg.data = "1"
-                self.arm_status_control_pub.publish(arm_status_msg)
-
         else:
             # ----------------- 空闲监控阶段：扫描分类区并决定塞入队列 -----------------
             if self.state != "IDLE":
                 self.state = "IDLE"
+
+            # 只要规划器自身处于非空闲的任务执行状态，就直接跳过新一轮扫描
+            if self.current_task_status != "IDLE":
+                return
+
+            # 安全检查：机械臂处于离线/检修/恢复等锁定状态时跳过扫描
+            with self.status_lock:
+                current_arm_status = self.latest_arm_status.strip().upper()
+            if current_arm_status in ["OFFLINE", "MAINTENANCE", "RECOVERY"]:
+                if self._frame_count % 60 == 0:
+                    self.get_logger().info(f"【扫描控制】机械臂处于锁定状态 [{self.latest_arm_status}]，跳过任务扫描。")
+                return
 
             tasks = []
             if get_arm_tasks is not None:
@@ -522,9 +554,11 @@ class PlanningCoordinatorNode(Node):
             uncompleted_tasks = [t for t in tasks if t.get('task_id') not in self.completed_task_ids]
 
             if not uncompleted_tasks:
-                if self._frame_count % 60 == 0:
-                    self.get_logger().info(f"【任务监控】所有指定的 {len(tasks)} 个任务已全部顺序执行完成。")
-                return
+                self.get_logger().info(
+                    f"【任务重置】所有指定的 {len(tasks)} 个任务已全部执行完成。自动重置任务链，准备下一轮循环..."
+                )
+                self.completed_task_ids.clear()
+                uncompleted_tasks = [t for t in tasks]
 
             # 1. 扫描分类区的所有任务目标并记录下来 (一帧扫描即可，不漏过任何现有的目标)
             with self.model_lock:

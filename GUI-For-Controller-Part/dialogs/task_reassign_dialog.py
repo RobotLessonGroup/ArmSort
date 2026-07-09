@@ -27,7 +27,13 @@ def _load_all_task_arms() -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {k: v for k, v in data.items() if isinstance(v, list)}
+    tasks = {k: v for k, v in data.items() if isinstance(v, list)}
+    # 确保所有任务都有 active 字段（兼容旧数据）
+    for arm, task_list in tasks.items():
+        for task in task_list:
+            if isinstance(task, dict) and "active" not in task:
+                task["active"] = True
+    return tasks
 
 
 def _save_tasks(tasks_data: dict):

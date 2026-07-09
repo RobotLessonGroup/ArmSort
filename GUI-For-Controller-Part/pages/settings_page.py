@@ -220,6 +220,20 @@ class SettingsPage(QWidget):
         theme_box.setLayout(theme_layout)
         body.addWidget(theme_box)
 
+        # ---- 抓拍保存路径 ----
+        snap_box = QGroupBox("抓拍保存路径")
+        snap_layout = QHBoxLayout()
+        snap_layout.addWidget(QLabel("保存到:"))
+        self.snap_path_edit = QLineEdit()
+        self.snap_path_edit.setPlaceholderText("如 ~/Pictures/snapshots")
+        self.snap_path_edit.setText(self._config_data.get("snapshot_path", "~/Pictures/snapshots"))
+        snap_layout.addWidget(self.snap_path_edit, 1)
+        snap_browse = QPushButton("浏览...")
+        snap_browse.clicked.connect(self._browse_snap_path)
+        snap_layout.addWidget(snap_browse)
+        snap_box.setLayout(snap_layout)
+        body.addWidget(snap_box)
+
         body.addStretch()
         layout.addLayout(body, 1)
 
@@ -324,6 +338,21 @@ class SettingsPage(QWidget):
         self.theme_combo.blockSignals(True)
         self.theme_combo.setCurrentText(mode)
         self.theme_combo.blockSignals(False)
+
+    def _browse_snap_path(self):
+        path = QFileDialog.getExistingDirectory(self, "选择抓拍保存目录", os.path.expanduser("~"))
+        if not path:
+            return
+        home = os.path.expanduser("~")
+        display = "~" + path[len(home):] if path.startswith(home) else path
+        self.snap_path_edit.setText(display)
+        self._config_data["snapshot_path"] = display
+        self._save_config()
+
+    def get_snapshot_path(self) -> str:
+        """返回解析后的抓拍保存绝对路径"""
+        raw = self._config_data.get("snapshot_path", "~/Pictures/snapshots")
+        return os.path.expanduser(raw)
 
     def _on_model_auto_loaded(self, resolved_path: str):
         """主窗口启动时自动加载模型后，同步设置页 UI"""

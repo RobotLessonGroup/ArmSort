@@ -16,6 +16,7 @@ from PyQt5.QtCore import Qt, QTimer, QSize
 from PyQt5.QtGui import QIcon, QFont
 
 from pages.device_page import DevicePage
+from pages.overview_page import OverviewPage
 from pages.monitor_page import MonitorPage
 from pages.task_page import TaskPage
 from pages.statistics_page import StatisticsPage
@@ -31,6 +32,7 @@ class MainWindow(QMainWindow):
     """GUI 主窗口"""
 
     NAV_ITEMS = [
+        ("总览", "OverviewPage"),
         ("设备管理", "DevicePage"),
         ("实时监控", "MonitorPage"),
         ("任务调度", "TaskPage"),
@@ -74,14 +76,15 @@ class MainWindow(QMainWindow):
         # 主区堆叠
         self.stack = QStackedWidget()
         self.stack.setObjectName("ContentArea")
+        self.overview_page = OverviewPage()
         self.device_page = DevicePage()
         self.monitor_page = MonitorPage()
         self.task_page = TaskPage()
         self.statistics_page = StatisticsPage()
         self.settings_page = SettingsPage()
-        for page in (self.device_page, self.monitor_page,
-                     self.task_page, self.statistics_page,
-                     self.settings_page):
+        for page in (self.overview_page, self.device_page,
+                     self.monitor_page, self.task_page,
+                     self.statistics_page, self.settings_page):
             self.stack.addWidget(page)
         body.addWidget(self.stack, 1)
         root.addLayout(body, 1)
@@ -100,41 +103,7 @@ class MainWindow(QMainWindow):
         title = QLabel("机械臂多机控制端")
         title.setObjectName("TitleLabel")
         layout.addWidget(title)
-
-        sub = QLabel("·  ROS 2 Multi-Arm Controller  ·")
-        sub.setObjectName("SubLabel")
-        layout.addWidget(sub)
         layout.addStretch()
-
-        # 全局机械臂选择
-        layout.addWidget(QLabel("当前机械臂:"))
-        self.global_arm_combo = QComboBox()
-        self.global_arm_combo.setMinimumWidth(160)
-        self.global_arm_combo.addItem("(未选择)")
-        layout.addWidget(self.global_arm_combo)
-
-        # 在线指示灯
-        self.online_dot = QLabel()
-        self.online_dot.setObjectName("OnlineDot")
-        self.online_dot.setProperty("online", "false")
-        self.online_dot.setFixedSize(12, 12)
-        layout.addWidget(self.online_dot)
-        self.online_label = QLabel("离线")
-        self.online_label.setObjectName("StatusOff")
-        layout.addWidget(self.online_label)
-
-        # 主题切换按钮
-        self.theme_btn = QPushButton("夜间")
-        self.theme_btn.setObjectName("PrimaryBtn")
-        self.theme_btn.setToolTip("切换日间/夜间模式")
-        self.theme_btn.setFixedWidth(60)
-        self.theme_btn.clicked.connect(self._toggle_theme)
-        layout.addWidget(self.theme_btn)
-
-        # 全局刷新
-        self.refresh_all_btn = QPushButton("刷新设备列表")
-        self.refresh_all_btn.setObjectName("PrimaryBtn")
-        layout.addWidget(self.refresh_all_btn)
 
         return top
 
@@ -186,28 +155,16 @@ class MainWindow(QMainWindow):
         return sb
 
     def _load_style(self):
-        """加载 QSS 主题（根据用户上次保存）"""
+        """加载 QSS 主题"""
         mode = ThemeManager.current_mode()
         ThemeManager.apply(mode)
-        self.theme_btn.setText("夜间" if mode == "light" else "日间")
-
-    def _toggle_theme(self):
-        """切换日间/夜间模式"""
-        current = ThemeManager.current_mode()
-        new_mode = "light" if current == "dark" else "dark"
-        ThemeManager.apply(new_mode)
-        self.theme_btn.setText("夜间" if new_mode == "light" else "日间")
-        # 同步设置页
-        self.settings_page.set_theme_mode(new_mode)
 
     # ---------------- 信号 ----------------
     def _wire_signals(self):
-        # 全局机械臂选择
-        self.global_arm_combo.currentTextChanged.connect(self._on_global_arm_changed)
         # 设备页选中机械臂
         self.device_page.arm_selected.connect(self._on_arm_selected)
-        # 全局刷新
-        self.refresh_all_btn.clicked.connect(self._refresh_all)
+        # 设备详情 → 跳转实时监控
+        self.device_page.monitor_requested.connect(self._on_monitor_requested)
         # 设置页检测器切换
         self.settings_page.detector_change_requested.connect(self._on_detector_change)
         # 设置页刷新间隔
@@ -221,38 +178,29 @@ class MainWindow(QMainWindow):
         name = self.NAV_ITEMS[index][0]
         self.lbl_pages.setText(f"当前页: {name}")
 
-    def _on_global_arm_changed(self, name: str):
-        """顶栏机械臂切换 - 同步各页"""
-        if name and name != "(未选择)":
-            idx = self.monitor_page.video_arm_combo.findText(name)
-            if idx >= 0:
-                self.monitor_page.video_arm_combo.setCurrentIndex(idx)
-
     def _on_arm_selected(self, sn: str):
-        """设备页选择某台机械臂"""
-        # 1. 顶栏下拉
-        idx = self.global_arm_combo.findText(sn)
-        if idx < 0:
-            self.global_arm_combo.addItem(sn)
-            idx = self.global_arm_combo.findText(sn)
-        self.global_arm_combo.setCurrentIndex(idx)
-        # 2. 同步其他页
-        self._on_global_arm_changed(sn)
+        """设备页选择某台机械臂 → 同步监控页"""
+        idx = self.monitor_page.video_arm_combo.findText(sn)
+        if idx >= 0:
+            self.monitor_page.video_arm_combo.setCurrentIndex(idx)
+
+    def _on_monitor_requested(self, arm_name: str):
+        """设备详情 → 跳转实时监控页，预选该机械臂"""
+        # 切换到监控页
+        for i, (name, _) in enumerate(self.NAV_ITEMS):
+            if name == "实时监控":
+                self._switch_page(i)
+                self.nav_buttons[i].setChecked(True)
+                break
+        # 预选机械臂
+        idx = self.monitor_page.video_arm_combo.findText(arm_name)
+        if idx >= 0:
+            self.monitor_page.video_arm_combo.setCurrentIndex(idx)
 
     def _refresh_all(self):
         """全局刷新：触发设备页重新拉取 → 同步各页机械臂列表"""
         self.device_page.refresh()
         arm_list = self.device_page.get_arm_list()
-        # 顶栏
-        cur = self.global_arm_combo.currentText()
-        self.global_arm_combo.blockSignals(True)
-        self.global_arm_combo.clear()
-        self.global_arm_combo.addItem("(未选择)")
-        self.global_arm_combo.addItems(arm_list)
-        if cur in ["(未选择)"] + arm_list:
-            self.global_arm_combo.setCurrentText(cur)
-        self.global_arm_combo.blockSignals(False)
-        # 监控 / 任务
         self.monitor_page.set_arm_list(arm_list)
         self.task_page.set_arm_list(arm_list)
         self.statistics_page.set_arm_list(arm_list)
@@ -341,7 +289,6 @@ class MainWindow(QMainWindow):
     def _update_status_bar(self):
         from datetime import datetime
         self.lbl_time.setText(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        # ROS 状态优先从 GUI 注册控制器获取，其次从监控页获取
         ros_connected = False
         if self.gui_reg_ctrl:
             try:
@@ -349,30 +296,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         if not ros_connected and hasattr(self.monitor_page, 'status_ctrl') and self.monitor_page.status_ctrl:
-            ros_connected = True  # GlobalStatusController 存在说明 ROS 已连接
-
+            ros_connected = True
         if ros_connected:
             self.lbl_ros.setText("● ROS 2: 已连接")
             self.lbl_ros.setStyleSheet("color: #a6e3a1;")
-            # 当前机械臂在线状态：从设备数据 status 字段判断
-            arm = self.global_arm_combo.currentText()
-            if arm and arm != "(未选择)":
-                online = False
-                # 优先从设备页缓存读取 status 字段
-                for sn, info in self.device_page.arms_data.items():
-                    if info.get("name") == arm:
-                        online = info.get("status") == "online"
-                        break
-                # 回退：GlobalStatusController
-                if not online and hasattr(self.monitor_page, 'status_ctrl') and self.monitor_page.status_ctrl:
-                    online = self.monitor_page.status_ctrl.is_arm_online(arm)
-                self.online_label.setText("在线" if online else "离线")
-                self.online_label.setObjectName("StatusOn" if online else "StatusOff")
-                self.online_dot.setProperty("online", "true" if online else "false")
-                self.online_label.style().unpolish(self.online_label)
-                self.online_label.style().polish(self.online_label)
-                self.online_dot.style().unpolish(self.online_dot)
-                self.online_dot.style().polish(self.online_dot)
         else:
             self.lbl_ros.setText("● ROS 2: 未连接")
             self.lbl_ros.setStyleSheet("color: #f38ba8;")
