@@ -9,14 +9,14 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
-        ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name, ['package.xml', '../../../../LICENSE']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='Mryan2005',
     maintainer_email='40586009+Mryan2005@users.noreply.github.com',
     description='ArmSort device discovery, task coordination and sorting statistics.',
-    license='TODO: License declaration',
+    license='AGPL-3.0-only',
     extras_require={
         'test': [
             'pytest',

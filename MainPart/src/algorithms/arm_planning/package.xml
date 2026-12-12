@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>ArmSort device discovery, task coordination and sorting statistics.</description>
   <maintainer email="40586009+Mryan2005@users.noreply.github.com">Mryan2005</maintainer>
-  <license>TODO: License declaration</license>
+  <license>AGPL-3.0-only</license>
 
   <depend>rclpy</depend>
   <depend>arm_interfaces</depend>

@@ -2,7 +2,7 @@
 
 ArmSort 让一台上位机协调多台机械臂完成仓储分拣。操作员在控制端指定物品类别和目标仓位，规划节点用 YOLO 识别相机画面中的物品，通过 ROS 2 Action 下发抓取和放置任务，再根据放置后的画面核验结果并更新分类计数。
 
-[离线试用](#离线试用) · [实机部署](#实机部署) · [系统架构](#系统架构) · [测试](#测试)
+[离线试用](#离线试用) · [实机部署](#实机部署) · [系统架构](#系统架构) · [测试](#测试) · [开源许可](#开源许可)
 
 ![ArmSort 多机控制端的模拟总览，Arm_A 和 Arm_B 在线，Arm_C 离线并可重新分配任务](docs/images/armsort-overview.png)
 
@@ -13,7 +13,7 @@ ArmSort 让一台上位机协调多台机械臂完成仓储分拣。操作员在
 准备一台有图形桌面的 Linux 电脑和 Python 3.10 或更高版本。模拟模式无需 ROS 2、摄像头或机械臂。
 
 ```bash
-git clone https://github.com/Mryan2005/Group-Project-Public.git ArmSort
+git clone https://github.com/RobotLessonGroup/ArmSort.git
 cd ArmSort
 python3 -m venv .venv
 source .venv/bin/activate
@@ -120,3 +120,12 @@ bash MainPart/run_driver_arm_bringup.sh video_fps:=15 jpeg_quality:=75 video_rel
 **如何判断流水线空闲？**
 
 控制端检查处于 `AVAILABLE` 和 `BUSY` 的设备。所有参与设备都可用，且三秒后设备集合与状态仍一致时，界面才显示空闲。传送带电机的控制与联锁需要在现场单独验证。
+
+## 开源许可
+
+除另有声明的文件外，ArmSort 的项目代码采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（SPDX 标识符 `AGPL-3.0-only`）。允许学习、修改和商业使用。
+
+- **分发软件时**，须保留版权和许可声明并附上许可证全文。分发受本许可约束的修改版时，须继续采用本许可，显著注明修改及日期。分发可执行文件时，须按第 6 条提供对应源码或获取方式。
+- **通过网络提供修改版时**，如果用户可以通过网络与该版本远程交互，须按第 13 条在显著位置向这些用户提供免费获取该版本对应源码的途径。
+
+第三方材料保留其原有许可。各 ROS 2 包的 `test/` 目录中带有 Open Source Robotics Foundation 版权声明的测试文件适用 [Apache-2.0](LICENSES/Apache-2.0.txt)。仓库附带的两份 `best.onnx` 内容相同，模型元数据标注为 [Ultralytics AGPL-3.0](https://ultralytics.com/license)。

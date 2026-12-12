@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>ROS 2 launch files for the ArmSort controller and robot arms.</description>
   <maintainer email="40586009+Mryan2005@users.noreply.github.com">Mryan2005</maintainer>
-  <license>TODO: License declaration</license>
+  <license>AGPL-3.0-only</license>
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>

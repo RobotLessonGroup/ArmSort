@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>ArmSort drivers for motion commands, camera streams and device status.</description>
   <maintainer email="40586009+Mryan2005@users.noreply.github.com">Mryan2005</maintainer>
-  <license>TODO: License declaration</license>
+  <license>AGPL-3.0-only</license>
 
   <depend>rclpy</depend>
   <depend>arm_sdk</depend>
