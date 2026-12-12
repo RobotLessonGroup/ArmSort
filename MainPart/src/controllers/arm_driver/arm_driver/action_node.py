@@ -1,15 +1,16 @@
 import rclpy
 from rclpy.node import Node
-from rclpy.action import ActionServer  
+from rclpy.action import ActionServer
 from rclpy.executors import MultiThreadedExecutor  # 引入多线程执行器
 from rclpy.callback_groups import ReentrantCallbackGroup  # 引入并发回调组
 import time
 from threading import Lock
 
-from arm_interfaces.action import ArmCommand  
+from arm_interfaces.action import ArmCommand
 from arm_sdk.hqyj_mqtt import MQTTClient
 from arm_sdk.action_pack import ArmActionPack
 from arm_sdk.arm_info import get_arm_info
+
 
 class ArmControlNode(Node):
     def __init__(self):
@@ -26,17 +27,17 @@ class ArmControlNode(Node):
         try:
             config = get_arm_info()
             self.get_logger().info('成功读取并解析本地 .smartarm/arm_info.yml 配置文件。')
-            
+
             normal_info = config.get('normal', {})
             default_name = normal_info.get('name', 'default_arm')
-            
+
             self.get_logger().info(
                 f"本机硬件信息 -> 名称: {default_name} | "
                 f"序列号: {normal_info.get('serial_no', 'unknown_sn')} | "
                 f"出厂日期: {normal_info.get('production_date', 'unknown_date')} | "
                 f"型号: {normal_info.get('types_of_robotic_arms', 'unknown_type')}"
             )
-            
+
             mqtt_info = config.get('mqtt', {})
             default_ip = mqtt_info.get('ip', '127.0.0.1')
             default_port = mqtt_info.get('port', 1883)
@@ -83,7 +84,7 @@ class ArmControlNode(Node):
             execute_callback=self.execute_callback,
             callback_group=self.callback_group
         )
-        
+
         # 6. 指令映射字典
         self.command_map = {
             9: ArmActionPack.restore_initial_state,        # 原先的 "init"
@@ -96,12 +97,12 @@ class ArmControlNode(Node):
             5: ArmActionPack.place_at_position_5,         # 原先的 "5"
             6: ArmActionPack.place_at_position_6,         # 原先的 "6"
             7: ArmActionPack.place_at_position_7,         # 原先的 "7"
-            8: ArmActionPack.place_at_position_8,         # 原先的 "8"      
+            8: ArmActionPack.place_at_position_8,         # 原先的 "8"
         }
         self.get_logger().info(f'[{self.robot_name}] Action 服务端已上线，监听话题: {action_name}')
 
     def execute_callback(self, goal_handle):
-        """一台机械臂同时只允许执行一个动作。冲突请求直接失败，避免延迟执行。"""
+        """一台机械臂同时只允许执行一个动作。冲突请求直接失败，避免延迟执行."""
         if not self._motion_lock.acquire(blocking=False):
             goal_handle.abort()
             result = ArmCommand.Result()
@@ -116,21 +117,21 @@ class ArmControlNode(Node):
     def _run_command(self, goal_handle):
         command_id = goal_handle.request.command
         self.get_logger().info(f'[{self.robot_name}] 收到 Action 运动目标，指令代号: {command_id}')
-        
+
         feedback_msg = ArmCommand.Feedback()
         action = self.command_map.get(command_id)
-        
+
         success = False
-        error_code = 0 
+        error_code = 0
 
         if action:
             try:
                 # 状态码 101：开始执行物理动作
                 feedback_msg.status = 101
                 goal_handle.publish_feedback(feedback_msg)
-                
+
                 self.get_logger().info(f'[{self.robot_name}] 正在执行物理动作方法: {action.__name__}')
-                
+
                 action(self.mqtt_client)
 
                 # 硬件协议未提供完成回执，保留原有的动作等待时间。
@@ -148,17 +149,17 @@ class ArmControlNode(Node):
                 # 状态码 200：动作执行圆满完成
                 feedback_msg.status = 200
                 goal_handle.publish_feedback(feedback_msg)
-                
+
                 success = True
                 error_code = 0
             except Exception as e:
                 self.get_logger().error(f'[{self.robot_name}] 执行物理动作发生异常: {e}')
                 success = False
-                error_code = 400  
+                error_code = 400
         else:
             self.get_logger().warn(f'[{self.robot_name}] 收到未知的 Action 目标指令代号: {command_id}')
             success = False
-            error_code = 404  
+            error_code = 404
 
         # 设置最终状态
         if success:
@@ -182,11 +183,11 @@ class ArmControlNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = ArmControlNode()
-    
+
     # 【优化点】使用 MultiThreadedExecutor 代替单线程 spin，释放多线程潜力
     executor = MultiThreadedExecutor()
     executor.add_node(node)
-    
+
     try:
         executor.spin()
     except KeyboardInterrupt:
@@ -196,6 +197,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

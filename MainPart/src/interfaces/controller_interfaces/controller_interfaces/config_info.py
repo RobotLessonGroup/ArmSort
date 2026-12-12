@@ -3,16 +3,12 @@ import yaml
 
 
 def get_config_path():
-    """
-    获取家目录 ~/.smartarm/ 下的 config.yml 路径
-    """
+    """获取家目录 ~/.smartarm/ 下的 config.yml 路径."""
     return os.path.expanduser(os.path.join("~", ".smartarm", "config.yml"))
 
 
 def read_config(config_file=None):
-    """
-    读取 ~/.smartarm/config.yml
-    """
+    """读取 ~/.smartarm/config.yml."""
     if config_file is None:
         config_file = get_config_path()
 
@@ -30,7 +26,8 @@ def read_config(config_file=None):
 
 def write_config(config_data, config_file=None):
     """
-    写入 ~/.smartarm/config.yml。
+    写入 ~/.smartarm/config.yml.
+
     如果家目录下的 .smartarm 文件夹不存在，会自动创建。
     """
     if config_file is None:
@@ -58,7 +55,8 @@ def write_config(config_data, config_file=None):
 
 def get_model_path(config_file=None):
     """
-    获取模型路径。
+    获取模型路径.
+
     1. 如果 config.yml 中配置了模型路径，则读取它（支持相对路径如 'best.onnx'，会自动补全为 '~/.smartarm/best.onnx'）。
     2. 如果 config.yml 中未配置路径，则默认返回家目录下的 '~/.smartarm/best.onnx' 作为默认路径。
     """
@@ -91,9 +89,7 @@ def get_model_path(config_file=None):
 
 
 def set_model_path(model_path, config_file=None):
-    """
-    设置并保存模型路径至 ~/.smartarm/config.yml
-    """
+    """设置并保存模型路径至 ~/.smartarm/config.yml."""
     if config_file is None:
         config_file = get_config_path()
 

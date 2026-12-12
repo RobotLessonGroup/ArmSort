@@ -3,14 +3,13 @@
 import os
 import yaml
 
+
 def get_raw_yaml_config():
-    """
-    自适应寻找并加载原始的 YAML 配置文件数据
-    """
+    """自适应寻找并加载原始的 YAML 配置文件数据."""
     # 1. 优先查找用户主目录 (~/.smartarm/arm_info.yml)
     home_dir = os.path.expanduser('~')
     config_path = os.path.join(home_dir, '.smartarm', 'arm_info.yml')
-    
+
     # 2. 如果主目录中不存在，尝试在当前工作目录下查找 (./.smartarm/arm_info.yml)
     if not os.path.exists(config_path):
         config_path = os.path.join(os.getcwd(), '.smartarm', 'arm_info.yml')
@@ -27,14 +26,15 @@ def get_raw_yaml_config():
     # 4. 加载并解析 YAML 文件
     with open(config_path, 'r', encoding='utf-8') as f:
         data = yaml.safe_load(f)
-        
+
     return data
 
 
 def flatten_list(target_list):
     """
-    辅助函数：将带有减号的列表形式字典扁平化为普通字典。
-    例如：将 [{'name': 'Arm_A'}, {'serial_no': 'SN01'}] 
+    辅助函数：将带有减号的列表形式字典扁平化为普通字典.
+
+    例如：将 [{'name': 'Arm_A'}, {'serial_no': 'SN01'}]
     自动转换为：{'name': 'Arm_A', 'serial_no': 'SN01'}
     """
     flat_dict = {}
@@ -47,14 +47,15 @@ def flatten_list(target_list):
 
 def get_arm_info():
     """
-    自适应格式化配置读取函数（供 ROS 2 驱动节点导入使用）。
+    自适应格式化配置读取函数（供 ROS 2 驱动节点导入使用）.
+
     自动处理列表和字典格式差异，返回统一、便于 Key 直接读取的标准嵌套字典。
     """
     try:
         raw_data = get_raw_yaml_config()
         if not raw_data:
             return {}
-        
+
         parsed_data = {}
 
         # 1. 解析 normal (下位机信息) 节点
@@ -96,7 +97,7 @@ if __name__ == '__main__':
         print("\n--- 读取并解析成功！解析后的标准数据结构如下 ---")
         import pprint
         pprint.pprint(info)
-        
+
         # 模拟节点端的数据字段提取测试
         normal_data = info.get('normal', {})
         mqtt_data = info.get('mqtt', {})
@@ -108,6 +109,6 @@ if __name__ == '__main__':
         print(f" MQTT 代理 IP: {mqtt_data.get('ip', '未找到')}")
         print(f" MQTT 监听端口: {mqtt_data.get('port', '未找到')}")
         print("自测试通过！代码及配置无语法和兼容性错误。")
-        
+
     except Exception as err:
         print(f"\n❌ 自测试失败: {err}")

@@ -4,7 +4,12 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger  # 用于主动查询服务
 from rclpy.qos import QoSProfile, DurabilityPolicy  # 用于配置历史缓存广播话题
 import json
-from controller_interfaces.arm_tsak_info import is_arm_name, load_all_tasks, register_arm, task_lists
+from controller_interfaces.arm_tsak_info import (
+    is_arm_name,
+    load_all_tasks,
+    register_arm,
+    task_lists,
+)
 
 
 class PlanningRegisterNode(Node):
@@ -71,7 +76,7 @@ class PlanningRegisterNode(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL
         )
         self.arms_list_pub = self.create_publisher(String, '/registered_arms_list', qos_profile)
-        
+
         # 10. 发布引导 GUI 注册的主动引导话题
         self.gui_register_pub = self.create_publisher(String, '/gui_registration_guide', 10)
 
@@ -104,9 +109,7 @@ class PlanningRegisterNode(Node):
         return response
 
     def gui_status_callback(self, msg):
-        """
-        处理 GUI 窗体的主动连接/注销消息，直接改变当前状态
-        """
+        """处理 GUI 窗体的主动连接/注销消息，直接改变当前状态."""
         try:
             data = json.loads(msg.data)
             action = data.get("action")
@@ -121,24 +124,20 @@ class PlanningRegisterNode(Node):
             self.get_logger().error(f"解析 GUI 状态异常: {e}")
 
     def gui_offline_callback(self, msg):
-        """
-        当接收到监控中心发出的 GUI 离线（超时等原因）通知时触发
-        """
+        """当接收到监控中心发出的 GUI 离线（超时等原因）通知时触发."""
         if self.gui_active:
             self.get_logger().warn("【🖥️ GUI 强制下线】: 收到监控中心通知，GUI 因心跳超时判定为关闭状态。")
             self.gui_active = False
 
     def registration_callback(self, msg):
-        """
-        处理下位机的上线注册请求（完全基于 name 进行管理）
-        """
+        """处理下位机的上线注册请求（完全基于 name 进行管理）."""
         try:
             data = json.loads(msg.data)
             if not isinstance(data, dict):
                 return
             name = data.get("name")
             serial_no = data.get("serial_no")
-            
+
             # 如果没有名称，尝试退化使用序列号，确保不崩溃
             arm_id = name if name else serial_no
             if not is_arm_name(arm_id):
@@ -182,7 +181,7 @@ class PlanningRegisterNode(Node):
                 self.get_logger().info(
                     f"【{action_str}】: 名称={arm_id} | SN={serial_no} | 底层 IP={data.get('ip', 'N/A')}"
                 )
-                
+
                 self.registered_arms[arm_id] = {
                     "name": arm_id,
                     "serial_no": serial_no,
@@ -197,18 +196,24 @@ class PlanningRegisterNode(Node):
                 discovered_msg = String()
                 discovered_msg.data = json.dumps(dict(data, name=arm_id, serial_no=serial_no))
                 self.discovered_pub.publish(discovered_msg)
-                
+
                 self.publish_registered_arms_list()
             else:
                 previous = self.registered_arms[arm_id].copy()
-                self.registered_arms[arm_id].update({
-                    "serial_no": serial_no,
-                    "production_date": data.get("production_date", self.registered_arms[arm_id].get("production_date")),
-                    "types_of_robotic_arms": data.get("types_of_robotic_arms", self.registered_arms[arm_id].get("types_of_robotic_arms")),
-                    "ip": data.get("ip", self.registered_arms[arm_id].get("ip")),
-                    "port": data.get("port", self.registered_arms[arm_id].get("port")),
-                    "status": "online"
-                })
+                self.registered_arms[arm_id].update(
+                    {
+                        "serial_no": serial_no,
+                        "production_date": data.get(
+                            "production_date", previous.get("production_date")
+                        ),
+                        "types_of_robotic_arms": data.get(
+                            "types_of_robotic_arms", previous.get("types_of_robotic_arms")
+                        ),
+                        "ip": data.get("ip", self.registered_arms[arm_id].get("ip")),
+                        "port": data.get("port", self.registered_arms[arm_id].get("port")),
+                        "status": "online",
+                    }
+                )
 
                 if previous != self.registered_arms[arm_id]:
                     self.publish_registered_arms_list()
@@ -220,16 +225,14 @@ class PlanningRegisterNode(Node):
             self.get_logger().error("解析注册报文 JSON 失败")
 
     def offline_callback(self, msg):
-        """
-        处理 Ping 节点发出的设备离线通知
-        """
+        """处理 Ping 节点发出的设备离线通知."""
         try:
             data = json.loads(msg.data)
             serial_no = data.get("serial_no")
             name = data.get("name", "unknown")
 
             self.configured_arms = self._load_configured_arms()
-            
+
             # 优先使用 name 作为标识，如果下位机上报的离线消息里没有 name，则通过注册表反向查出 name
             arm_id = name if name and name != "unknown" else None
             if not arm_id and serial_no:
@@ -237,7 +240,7 @@ class PlanningRegisterNode(Node):
                     if v.get("serial_no") == serial_no:
                         arm_id = k
                         break
-            
+
             if arm_id and arm_id in self.registered_arms:
                 if arm_id in self.configured_arms:
                     self.get_logger().warn(f"【🟡 预置设备离线】: 机械臂 [{arm_id}] 离线，状态修改为 offline。")
@@ -245,9 +248,9 @@ class PlanningRegisterNode(Node):
                 else:
                     self.get_logger().warn(f"【🔴 临时设备离线】: 临时机械臂 [{arm_id}] 已被移除。")
                     del self.registered_arms[arm_id]
-                
+
                 self.publish_registered_arms_list()
-                
+
         except Exception as e:
             self.get_logger().error(f"处理离线移除通知错误: {e}")
 
@@ -263,6 +266,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

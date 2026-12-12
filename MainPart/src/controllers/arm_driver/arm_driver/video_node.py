@@ -4,7 +4,7 @@
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image           # 原生图像消息 [2]
-from sensor_msgs.msg import CompressedImage # 压缩图像消息 [4]
+from sensor_msgs.msg import CompressedImage  # 压缩图像消息 [4]
 import cv2
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 import sys
@@ -13,10 +13,11 @@ import time
 import subprocess                            # 用于在后台自动调用 v4l2-ctl 配置硬件
 from arm_sdk.arm_info import get_arm_info    # 导入机械臂信息获取函数
 
+
 class SpeedUpImagePublisher(Node):
     def __init__(self):
         super().__init__('speed_up_image_publisher')
-        
+
         self.use_compression = self.declare_parameter('use_compression', True).value
         fps = self.declare_parameter('video_fps', 30).value
         self.jpeg_quality = self.declare_parameter('jpeg_quality', 80).value
@@ -30,9 +31,15 @@ class SpeedUpImagePublisher(Node):
         try:
             self.arm_info = get_arm_info()
             if isinstance(self.arm_info, dict):
-                normal_cfg = self.arm_info.get('normal', {}) if 'normal' in self.arm_info else self.arm_info
+                normal_cfg = (
+                    self.arm_info.get('normal', {})
+                    if 'normal' in self.arm_info
+                    else self.arm_info
+                )
                 self.arm_name = normal_cfg.get('name', self.arm_info.get('name', 'arm_default'))
-                self.video_device = normal_cfg.get('video_device', self.arm_info.get('video_device', 20))
+                self.video_device = normal_cfg.get(
+                    'video_device', self.arm_info.get('video_device', 20)
+                )
             else:
                 self.arm_name = getattr(self.arm_info, 'name', 'arm_default')
                 self.video_device = getattr(self.arm_info, 'video_device', 20)
@@ -44,7 +51,12 @@ class SpeedUpImagePublisher(Node):
         # ------------------ 提速配置 2：V4L2 硬件降帧锁解除 ------------------
         # 调用系统 v4l2-ctl 工具，强行关闭低光降帧优先权，锁定恒定 30 FPS 输出
         try:
-            cmd = ["v4l2-ctl", "-d", f"/dev/video{self.video_device}", "--set-ctrl=exposure_auto_priority=0"]
+            cmd = [
+                "v4l2-ctl",
+                "-d",
+                f"/dev/video{self.video_device}",
+                "--set-ctrl=exposure_auto_priority=0",
+            ]
             subprocess.run(cmd, capture_output=True, check=True, timeout=3)
             self.get_logger().info('已关闭相机低光自动降帧')
         except Exception as e:
@@ -58,27 +70,27 @@ class SpeedUpImagePublisher(Node):
         else:
             topic_name = f'/{self.arm_name}/image_raw'
             self.publisher_ = self.create_publisher(Image, topic_name, qos)
-            
+
         self.get_logger().info(f'图像发布通道已建立: {topic_name}')
-        
+
         # 打开摄像头并强制指定 V4L2 后端
         self.cap = cv2.VideoCapture(self.video_device, cv2.CAP_V4L2)
         if not self.cap.isOpened():
             self.get_logger().error(f'无法打开视频设备 /dev/video{self.video_device}')
             sys.exit(1)
-            
+
         # 硬件级提速：强制使用 MJPG 硬件解码传输，绕开带宽限制
         self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         self.cap.set(cv2.CAP_PROP_FPS, 30)
-        
+
         # 多线程异步采集设置 (解耦 I/O 阻塞)
         self.latest_frame = None
         self.running = True
         self.request_frame = threading.Event()
         self.frame_lock = threading.Lock()
-        
+
         # 开启独立采集线程
         self.capture_thread = threading.Thread(target=self._async_capture_loop, daemon=True)
         self.capture_thread.start()
@@ -87,7 +99,7 @@ class SpeedUpImagePublisher(Node):
         self.get_logger().info(f'相机 {self.arm_name} 发布上限为 {fps} FPS')
 
     def _async_capture_loop(self):
-        """持续排空相机缓存。仅在下游请求新帧时，才将 MJPEG 解码为 BGR。"""
+        """持续排空相机缓存。仅在下游请求新帧时，才将 MJPEG 解码为 BGR."""
         try:
             while self.running and rclpy.ok():
                 if not self.cap.grab():
@@ -115,7 +127,9 @@ class SpeedUpImagePublisher(Node):
 
         try:
             if self.use_compression:
-                ok, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+                ok, encoded = cv2.imencode(
+                    '.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
+                )
                 if not ok:
                     return
                 msg = CompressedImage()
@@ -151,6 +165,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

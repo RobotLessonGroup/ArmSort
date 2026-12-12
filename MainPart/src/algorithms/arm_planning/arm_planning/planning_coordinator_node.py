@@ -1,4 +1,3 @@
-import os
 import sys
 import cv2
 import json  # 用于将任务字典转化为 JSON 字符串传输
@@ -19,18 +18,8 @@ from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 # 核心修改：引入互斥回调组，确保图像接收不产生并发冲突
 from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
-from arm_interfaces.action import ArmCommand 
+from arm_interfaces.action import ArmCommand
 
-# =========================================================================
-# 动态添加家目录 ~/.smartarm/动态 Python 路径，确保可以从隐藏目录直接导入
-# =========================================================================
-DEFAULT_DIR = os.path.join(os.path.expanduser('~'), '.smartarm')
-if DEFAULT_DIR not in sys.path:
-    sys.path.append(DEFAULT_DIR)
-
-# =========================================================================
-# 多级容错导入：兼容 arm_tsak_info、arm_task_info 及 ~/.smartarm/arm_tasks.py
-# =========================================================================
 from controller_interfaces.arm_tsak_info import get_arm_tasks, is_active
 from controller_interfaces.predict_single_image import load_model, predict_single_image1
 
@@ -62,9 +51,9 @@ class PlanningCoordinatorNode(Node):
         # 2. 线程安全锁与任务队列初始化
         self.model_lock = threading.Lock()  # 保护 self.model 不被并发调用
         self.task_queue = queue.Queue()
-        self.current_task_status = "IDLE"  # 可选状态: "IDLE", "PENDING", "PICKING", "PLACING", "VERIFYING", "VERIFIED", "COMPLETED"
+        self.current_task_status = "IDLE"
         self.active_place_position = None  # 记录当前执行任务的放置目的槽位号
-        
+
         # 3. 动态任务队列状态跟踪变量
         self.completed_task_ids = set()    # 存储已完成的任务 ID 集合
         self.active_running_task = None    # 记录当前正在队列中执行的子任务字典
@@ -107,9 +96,9 @@ class PlanningCoordinatorNode(Node):
         action_topic = f'/{self.arm_id}/execute_arm_motion'
         self.get_logger().info(f'正在创建并注册动作客户端，话题为: {action_topic}')
         self.action_client = ActionClient(
-            self, 
-            ArmCommand, 
-            action_topic, 
+            self,
+            ArmCommand,
+            action_topic,
             callback_group=self.callback_group
         )
 
@@ -123,8 +112,8 @@ class PlanningCoordinatorNode(Node):
         # 8. 自动构建对应的压缩图像订阅话题并绑定到【互斥回调组】中
         self.topic_name = f'/{self.arm_id}/image_raw/compressed'
         self.subscription = self.create_subscription(
-            CompressedImage, 
-            self.topic_name, 
+            CompressedImage,
+            self.topic_name,
             self.image_callback,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
             callback_group=self.image_callback_group
@@ -182,9 +171,7 @@ class PlanningCoordinatorNode(Node):
         self.get_logger().info("PlanningCoordinatorNode 初始化完成。")
 
     def arm_status_callback(self, msg):
-        """
-        更新机械臂实时状态信息的回调函数
-        """
+        """更新机械臂实时状态信息的回调函数."""
         status_received = msg.data.strip()
         with self.status_lock:
             old_status = self.latest_arm_status
@@ -209,9 +196,7 @@ class PlanningCoordinatorNode(Node):
             self.state = "IDLE"
 
     def send_action_goal_sync(self, cmd_id):
-        """
-        同步发送 Action 运动目标（会挂起当前后台线程直到机械臂运动完成，不影响 ROS2 主流转）
-        """
+        """同步发送 Action 运动目标（会挂起当前后台线程直到机械臂运动完成，不影响 ROS2 主流转）."""
         event = threading.Event()
         success = False
 
@@ -230,7 +215,9 @@ class PlanningCoordinatorNode(Node):
             try:
                 result = future.result().result
                 success = result.success
-                self.get_logger().info(f"[{self.arm_id} 执行结束] 结果: {success}, 错误码: {result.error_code}")
+                self.get_logger().info(
+                    f"[{self.arm_id} 执行结束] 结果: {success}, 错误码: {result.error_code}"
+                )
             except Exception as e:
                 self.get_logger().error(f"[{self.arm_id}] 获取 Action 执行结果失败: {e}")
             event.set()
@@ -253,9 +240,7 @@ class PlanningCoordinatorNode(Node):
         return success
 
     def _queue_worker(self):
-        """
-        后台动作消费者线程：处理队列中的串行抓放任务
-        """
+        """后台动作消费者线程：处理队列中的串行抓放任务."""
         while rclpy.ok():
             try:
                 # 阻塞式从队列中获取任务，超时设为 1 秒以便能够正确响应节点关闭
@@ -266,10 +251,12 @@ class PlanningCoordinatorNode(Node):
             # 解包：增加传入任务本身的字典数据，使工作线程在流转时明确感知当前操作的具体任务属性
             pick_pos, place_pos, is_visual_trigger, task_dict = task_data
             self.active_running_task = task_dict
-            
+
             # ----------------- 步骤前延时 -----------------
             if is_visual_trigger:
-                self.get_logger().info(f"【队列处理】检测到视觉触发任务 [{task_dict.get('task_id')}]，延迟 2.0 秒以确保底层完全接收并解析坐标...")
+                self.get_logger().info(
+                    f"【队列处理】检测到视觉触发任务 [{task_dict.get('task_id')}]，延迟 2.0 秒以确保底层完全接收并解析坐标..."
+                )
                 time.sleep(2.0)
                 self.current_task_status = "PICKING"  # 进入拾取动作阶段
 
@@ -282,15 +269,15 @@ class PlanningCoordinatorNode(Node):
             while rclpy.ok():
                 with self.status_lock:
                     current_status = self.latest_arm_status
-                
-                if current_status in ["AVAILABLE", "BUSY"] and current_status not in ["STOP", "STOPPED", "ESTOP"]:
-                    self.get_logger().info(f"【状态检查】机械臂状态确认: AVAILABLE。准备开始执行动作。")
+
+                if current_status in ("AVAILABLE", "BUSY"):
+                    self.get_logger().info("【状态检查】机械臂状态确认: AVAILABLE。准备开始执行动作。")
                     break
                 else:
                     now = time.time()
                     if now - last_log_time >= 3.0:
                         self.get_logger().warn(
-                            f"【状态检查阻断】当前机械臂状态为 [{current_status}] (不符合可执行条件 AVAILABLE)，挂起抓取动作。等待中..."
+                            f"[{current_status}] 暂停抓取，等待机械臂可用。等待中..."
                         )
                         last_log_time = now
                     time.sleep(0.1)
@@ -299,7 +286,7 @@ class PlanningCoordinatorNode(Node):
             self.get_logger().info(f"【队列处理】第一步：执行抓取位置 {pick_pos}")
             success_pick = self.send_action_goal_sync(pick_pos)
             if not success_pick:
-                self.get_logger().warn(f"【队列处理】第一步抓取执行未报告成功，仍将等待并继续下一步动作。")
+                self.get_logger().warn("【队列处理】第一步抓取执行未报告成功，仍将等待并继续下一步动作。")
 
             # 抓完后原地等待 3 秒
             self.get_logger().info("【队列处理】第一步动作完成，等待...")
@@ -313,7 +300,7 @@ class PlanningCoordinatorNode(Node):
             self.get_logger().info(f"【队列处理】第二步：执行放置位置 {place_pos}")
             success_place = self.send_action_goal_sync(place_pos)
             if not success_place:
-                self.get_logger().warn(f"【队列处理】第二步放置执行未报告成功。")
+                self.get_logger().warn("【队列处理】第二步放置执行未报告成功。")
 
             # 放完后原地等待 3 秒
             self.get_logger().info("【队列处理】第二步动作完成，等待...")
@@ -323,12 +310,12 @@ class PlanningCoordinatorNode(Node):
             if is_visual_trigger:
                 self.current_task_status = "VERIFYING"
                 self.get_logger().info("【队列处理】已触发放置校验，等待图像流进行自适应位置确认...")
-                
+
                 # 阻塞等待图像回调将状态置为 "VERIFIED"
                 start_time = time.time()
                 while self.current_task_status == "VERIFYING" and (time.time() - start_time) < 5.0:
                     time.sleep(0.1)
-                
+
                 if self.current_task_status == "VERIFYING":
                     self.get_logger().warn("【队列处理】放置校验超时（未能在 5.0 秒内获取到验证反馈），强制继续回位动作。")
                 else:
@@ -338,7 +325,7 @@ class PlanningCoordinatorNode(Node):
             self.get_logger().info(f"【队列处理】第三步：执行返回初始位置以移开机械臂 (CMD: {self.home_cmd_id})")
             success_home = self.send_action_goal_sync(self.home_cmd_id)
             if not success_home:
-                self.get_logger().warn(f"【队列处理】第三步返回初始位置执行未报告成功。")
+                self.get_logger().warn("【队列处理】第三步返回初始位置执行未报告成功。")
 
             # 等待机械臂完全回位，彻底离开相机对仓库的视野
             self.get_logger().info("【队列处理】第三步动作完成，等待以确保机械臂完全离开视野...")
@@ -366,18 +353,16 @@ class PlanningCoordinatorNode(Node):
             self.active_running_task = None  # 置空
 
     def external_command_callback(self, msg):
-        """
-        处理来自外部话题指令
-        """
+        """处理来自外部话题指令."""
         raw_data = msg.data.strip()
         if not raw_data:
             return
-        
+
         try:
             parts = raw_data.split()
             if len(parts) == 2:
                 pick_raw, place_raw = parts[0], parts[1]
-                
+
                 pick_cmd = CMD_MAPPING.get(pick_raw, None)
                 if pick_cmd is None:
                     pick_cmd = int(pick_raw)
@@ -396,12 +381,13 @@ class PlanningCoordinatorNode(Node):
 
     def is_in_target_place(self, slot_id, detected_class_id, tasks):
         """
-        自适应检测。基于任务中的放置目的地（target_place），判断当前检测到的物体是否已经正确放置在该位置。
+        自适应检测。基于任务中的放置目的地（target_place），判断当前检测到的物体是否已经正确放置在该位置.
+
         这避免了对于特定物体在 1, 2, 3, 4 初始槽位上的硬编码映射。
         """
         if not tasks:
             return False
-            
+
         for task in tasks:
             t_class_id = task.get('target_class_id')
             if t_class_id is not None:
@@ -422,7 +408,7 @@ class PlanningCoordinatorNode(Node):
         try:
             np_arr = np.frombuffer(msg.data, np.uint8)
             cv_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-            
+
             if cv_image is None:
                 self.get_logger().warn('图像解码失败')
                 return
@@ -434,7 +420,7 @@ class PlanningCoordinatorNode(Node):
 
         frame = cv_image
         h, w, _ = frame.shape
-        
+
         div_x = self.get_parameter('slot_divider_x').value
         div_y = self.get_parameter('slot_divider_y').value
         min_area_val = self.get_parameter('min_area').value
@@ -452,15 +438,46 @@ class PlanningCoordinatorNode(Node):
         font_scale = 0.8
         color = (0, 0, 255)
         thickness = 2
-        
-        cv2.putText(frame, "Slot 1 (TL)", (20, 40), font, font_scale, color, thickness, cv2.LINE_AA)
-        cv2.putText(frame, "Slot 2 (TR)", (div_x + 20, 40), font, font_scale, color, thickness, cv2.LINE_AA)
-        cv2.putText(frame, "Slot 3 (BL)", (20, div_y + 40), font, font_scale, color, thickness, cv2.LINE_AA)
-        cv2.putText(frame, "Slot 4 (BR)", (div_x + 20, div_y + 40), font, font_scale, color, thickness, cv2.LINE_AA)
+
+        cv2.putText(
+            frame, "Slot 1 (TL)", (20, 40), font, font_scale, color, thickness, cv2.LINE_AA
+        )
+        cv2.putText(
+            frame,
+            "Slot 2 (TR)",
+            (div_x + 20, 40),
+            font,
+            font_scale,
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            frame,
+            "Slot 3 (BL)",
+            (20, div_y + 40),
+            font,
+            font_scale,
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            frame,
+            "Slot 4 (BR)",
+            (div_x + 20, div_y + 40),
+            font,
+            font_scale,
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
 
         # 定期发布系统状态
         status_msg = String()
-        status_msg.data = f"State: {self.state}, Counter: {self.counter}, QueueSize: {self.task_queue.qsize()}"
+        status_msg.data = (
+            f"State: {self.state}, Counter: {self.counter}, QueueSize: {self.task_queue.qsize()}"
+        )
         self.status_pub.publish(status_msg)
 
         # ------------------ 自动化调度状态机 ------------------
@@ -513,7 +530,9 @@ class PlanningCoordinatorNode(Node):
                     self.counter += 1
                     self.get_logger().info(f"【放置状态】子任务 [{task_id}] 放置验证成功！当前总计数值: {self.counter}")
                 else:
-                    self.get_logger().warn(f"【放置状态】未在预期象限（象限 ID: {target_slot_id_val}）检测到放置好的物体，验证失败。")
+                    self.get_logger().warn(
+                        f"【放置状态】未在预期象限（象限 ID: {target_slot_id_val}）检测到放置好的物体，验证失败。"
+                    )
 
                 self.current_task_status = "VERIFIED"
 
@@ -551,7 +570,9 @@ class PlanningCoordinatorNode(Node):
                 self._last_task_ids = current_task_ids
 
             # 筛选出当前还未被执行的子任务
-            uncompleted_tasks = [t for t in tasks if t.get('task_id') not in self.completed_task_ids]
+            uncompleted_tasks = [
+                t for t in tasks if t.get('task_id') not in self.completed_task_ids
+            ]
 
             if not uncompleted_tasks:
                 self.get_logger().info(
@@ -599,7 +620,7 @@ class PlanningCoordinatorNode(Node):
                     }
                     if self._frame_count % 30 == 0:
                         self.get_logger().info(
-                            f"【扫描记录】检测到潜在任务目标: 类别 {detected_class_id} 处于槽位 {slot_id + 1}，坐标: ({cx:.1f}, {cy:.1f})"
+                            f"类别 {detected_class_id}，槽位 {slot_id + 1}，坐标 ({cx:.1f}, {cy:.1f})"
                         )
 
             # 2. 将扫描到的所有匹配坐标，批量写入/注入到 tasks 列表中
@@ -635,9 +656,9 @@ class PlanningCoordinatorNode(Node):
                     # 标注调试画面
                     cv2.circle(frame, (int(cx), int(cy)), 8, (0, 255, 255), -1)
                     cv2.putText(
-                        frame, 
-                        f"Queued: {task_id} (Slot {target_slot_id + 1})", 
-                        (int(cx) + 10, int(cy) - 10), 
+                        frame,
+                        f"Queued: {task_id} (Slot {target_slot_id + 1})",
+                        (int(cx) + 10, int(cy) - 10),
                         font, 0.6, (0, 255, 255), 2, cv2.LINE_AA
                     )
 
@@ -646,7 +667,10 @@ class PlanningCoordinatorNode(Node):
 
                     # 注入后台队列并附带任务体，支持队列串行处理
                     self.task_queue.put((pick_position, place_position, True, task))
-                    self.get_logger().info(f"  -> 子任务 [{task_id}] (类别 {t_class_id}) 塞入队列: 槽 {pick_position} -> 仓 {place_position}")
+                    self.get_logger().info(
+                        f"  -> 子任务 [{task_id}] (类别 {t_class_id}) 加入队列，"
+                        f"槽 {pick_position} -> 仓 {place_position}"
+                    )
 
                 # 发布注入了扫描坐标的任务配置大包
                 task_msg = String()

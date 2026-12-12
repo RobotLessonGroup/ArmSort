@@ -18,7 +18,7 @@ from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 # 核心修改：引入互斥回调组，确保图像接收不产生并发冲突
 from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
-from arm_interfaces.action import ArmCommand 
+from arm_interfaces.action import ArmCommand
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 # 导入统计服务接口
@@ -29,7 +29,19 @@ from controller_interfaces.predict_single_image import load_model, predict_singl
 
 # 定义指令映射（兼容字符型指令和整型指令转化）
 CMD_MAPPING = {
-    "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10, "init": 9, "bow": 10
+    "0": 0,
+    "1": 1,
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "7": 7,
+    "8": 8,
+    "9": 9,
+    "10": 10,
+    "init": 9,
+    "bow": 10,
 }
 
 # 物理位置映射常量
@@ -42,8 +54,9 @@ WAREHOUSE_PLACE_TO_SLOT = {
 
 
 class PlanningCoordinatorNode(Node):
-
-    def __init__(self, arm_id=None, *, model=None, model_lock=None, node_name='planning_coordinator_node'):
+    def __init__(
+        self, arm_id=None, *, model=None, model_lock=None, node_name='planning_coordinator_node'
+    ):
         # 不继承 launch 给管理节点设置的 __node 重映射。
         super().__init__(node_name, use_global_arguments=node_name == 'planning_coordinator_node')
         self._closing = threading.Event()
@@ -54,18 +67,18 @@ class PlanningCoordinatorNode(Node):
         # 线程安全锁与任务队列初始化
         self.model_lock = model_lock if model_lock is not None else threading.Lock()
         self.task_queue = queue.Queue()
-        self.current_task_status = "IDLE"  # "IDLE", "PENDING", "PICKING", "PLACING", "VERIFYING", "VERIFIED"
-        self.active_place_position = None  
-        self.stop_mode = False             
-        self.last_verification_success = False  
-        
+        self.current_task_status = "IDLE"
+        self.active_place_position = None
+        self.stop_mode = False
+        self.last_verification_success = False
+
         # 动态任务队列状态跟踪变量（彻底弃用 completed_task_ids，实现规则常驻）
-        self.active_running_task = None    
+        self.active_running_task = None
         self._owns_busy = False
 
-        self.state = "IDLE" 
+        self.state = "IDLE"
         self.counter = 0
-        self.warehouse_roi = [800, 100, 1200, 500]  
+        self.warehouse_roi = [800, 100, 1200, 500]
 
         self.declare_parameter('warehouse_roi', [800, 100, 1200, 500])
         self.warehouse_roi = self.get_parameter('warehouse_roi').value
@@ -75,7 +88,7 @@ class PlanningCoordinatorNode(Node):
         self.declare_parameter('slot_cmd_offset', 1)
         self.slot_cmd_offset = self.get_parameter('slot_cmd_offset').value
 
-        self.declare_parameter('min_area', 5000) 
+        self.declare_parameter('min_area', 5000)
         self.declare_parameter('conf_threshold', 0.75)
         self.declare_parameter('home_cmd_id', 0)
         self.home_cmd_id = self.get_parameter('home_cmd_id').value
@@ -90,9 +103,9 @@ class PlanningCoordinatorNode(Node):
         action_topic = f'/{self.arm_id}/execute_arm_motion'
         self.get_logger().info(f'正在创建并注册动作客户端，话题为: {action_topic}')
         self.action_client = ActionClient(
-            self, 
-            ArmCommand, 
-            action_topic, 
+            self,
+            ArmCommand,
+            action_topic,
             callback_group=self.callback_group
         )
 
@@ -112,7 +125,7 @@ class PlanningCoordinatorNode(Node):
             10,
             callback_group=self.callback_group
         )
-        
+
         self.status_lock = threading.Lock()
         self.latest_arm_status = "OFFLINE"
 
@@ -123,12 +136,16 @@ class PlanningCoordinatorNode(Node):
             10,
             callback_group=self.callback_group
         )
-        
+
         self.command_pub = self.create_publisher(Point, f'/{self.arm_id}/grab_command', 10)
         self.task_command_pub = self.create_publisher(String, f'/{self.arm_id}/task_command', 10)
         self.status_pub = self.create_publisher(String, '/planning/coordinator_status', 10)
-        self.arm_status_control_pub = self.create_publisher(String, f'/{self.arm_id}/arm_status_control', 10)
-        self.debug_image_pub = self.create_publisher(CompressedImage, f'/{self.arm_id}/annotated_image/compressed', 1)
+        self.arm_status_control_pub = self.create_publisher(
+            String, f'/{self.arm_id}/arm_status_control', 10
+        )
+        self.debug_image_pub = self.create_publisher(
+            CompressedImage, f'/{self.arm_id}/annotated_image/compressed', 1
+        )
 
         self.arm_status_control_sub = self.create_subscription(
             String,
@@ -161,7 +178,11 @@ class PlanningCoordinatorNode(Node):
     def is_stopped(self):
         with self.status_lock:
             status_upper = self.latest_arm_status.strip().upper()
-        return self._closing.is_set() or self.stop_mode or status_upper in ("STOP", "STOPPED", "ESTOP", "6")
+        return (
+            self._closing.is_set()
+            or self.stop_mode
+            or status_upper in ("STOP", "STOPPED", "ESTOP", "6")
+        )
 
     def wait_if_stopped(self):
         last_log_time = 0.0
@@ -180,7 +201,7 @@ class PlanningCoordinatorNode(Node):
                 self.task_queue.task_done()
             except queue.Empty:
                 break
-        
+
         self.active_running_task = None
         self._owns_busy = False
         self.current_task_status = "IDLE"
@@ -191,11 +212,16 @@ class PlanningCoordinatorNode(Node):
         with self.status_lock:
             old_status = self.latest_arm_status
             self.latest_arm_status = status_received
-        
+
         if status_received != old_status:
             self.get_logger().info(f"【状态订阅调试】收到状态更新: 从 '{old_status}' 变更为 '{status_received}'")
 
-        if status_received != old_status and status_received.upper() in ("STOP", "STOPPED", "ESTOP", "6"):
+        if status_received != old_status and status_received.upper() in (
+            "STOP",
+            "STOPPED",
+            "ESTOP",
+            "6",
+        ):
             self._clear_and_reset_coordinator()
 
     def arm_status_control_callback(self, msg):
@@ -255,7 +281,7 @@ class PlanningCoordinatorNode(Node):
                 get_result_future.add_done_callback(get_result_callback)
             except Exception as e:
                 self.get_logger().error(f"[{self.arm_id}] 请求动作异常: {e}")
-                event.set() 
+                event.set()
 
         def get_result_callback(future):
             nonlocal success
@@ -265,7 +291,7 @@ class PlanningCoordinatorNode(Node):
             except Exception as e:
                 self.get_logger().error(f"[{self.arm_id}] Action 执行结果获取失败: {e}")
             finally:
-                event.set() 
+                event.set()
 
         goal_msg = ArmCommand.Goal()
         goal_msg.command = int(cmd_id)
@@ -317,7 +343,7 @@ class PlanningCoordinatorNode(Node):
                 pick_pos, place_pos, is_visual_trigger, task_dict = task_data
                 self.active_running_task = task_dict if is_visual_trigger else {}
                 self.wait_if_stopped()
-                
+
                 if self.active_running_task is None:
                     continue
 
@@ -340,7 +366,7 @@ class PlanningCoordinatorNode(Node):
 
                     with self.status_lock:
                         current_status = self.latest_arm_status.strip().upper()
-                    
+
                     if current_status in ("AVAILABLE", "BUSY"):
                         break
                     else:
@@ -355,7 +381,8 @@ class PlanningCoordinatorNode(Node):
 
                 # ========================== 动作组 ==========================
                 self.wait_if_stopped()
-                if self.active_running_task is None: continue
+                if self.active_running_task is None:
+                    continue
                 if not self.send_action_goal_sync(pick_pos):
                     raise RuntimeError("动作执行失败，暂停后续任务")
                 if self._closing.wait(3.0) or self.active_running_task is None:
@@ -364,7 +391,8 @@ class PlanningCoordinatorNode(Node):
                 self.current_task_status = self.state = "PLACING"
 
                 self.wait_if_stopped()
-                if self.active_running_task is None: continue
+                if self.active_running_task is None:
+                    continue
                 if not self.send_action_goal_sync(place_pos):
                     raise RuntimeError("动作执行失败，暂停后续任务")
                 if self._closing.wait(3.0) or self.active_running_task is None:
@@ -372,18 +400,24 @@ class PlanningCoordinatorNode(Node):
 
                 # ========================== 自适应校验 ==========================
                 self.wait_if_stopped()
-                if self.active_running_task is None: continue
+                if self.active_running_task is None:
+                    continue
                 if is_visual_trigger:
                     self.last_verification_success = False
                     self.current_task_status = self.state = "VERIFYING"
 
                     start_time = time.monotonic()
-                    while self.current_task_status == "VERIFYING" and (time.monotonic() - start_time) < 5.0:
+                    while (
+                        self.current_task_status == "VERIFYING"
+                        and (time.monotonic() - start_time) < 5.0
+                    ):
                         self.wait_if_stopped()
-                        if self.active_running_task is None: break
+                        if self.active_running_task is None:
+                            break
                         time.sleep(0.1)
-                    
-                    if self.active_running_task is None: continue
+
+                    if self.active_running_task is None:
+                        continue
 
                     if self.current_task_status == "VERIFYING":
                         self.get_logger().warn("【队列处理】放置校验超时，强制继续回位动作。")
@@ -395,7 +429,8 @@ class PlanningCoordinatorNode(Node):
 
                 # ========================== 回位 ==========================
                 self.wait_if_stopped()
-                if self.active_running_task is None: continue
+                if self.active_running_task is None:
+                    continue
                 if not self.send_action_goal_sync(self.home_cmd_id):
                     raise RuntimeError("动作执行失败，暂停后续任务")
                 if self._closing.wait(3.0) or self.active_running_task is None:
@@ -410,7 +445,9 @@ class PlanningCoordinatorNode(Node):
             finally:
                 self.task_queue.task_done()
                 self.active_running_task = None
-                self.current_task_status = self.state = "IDLE" if self.task_queue.empty() else "PENDING"
+                self.current_task_status = self.state = (
+                    "IDLE" if self.task_queue.empty() else "PENDING"
+                )
                 # 等待整个队列（包括追加的手动任务）完成后释放本批次的 BUSY。
                 # 故障、停机或人工设定的状态不能被 finally 中的 AVAILABLE 覆盖。
                 if (completed and self._owns_busy and self.task_queue.empty()
@@ -422,8 +459,9 @@ class PlanningCoordinatorNode(Node):
 
     def external_command_callback(self, msg):
         raw_data = msg.data.strip()
-        if not raw_data: return
-        
+        if not raw_data:
+            return
+
         raw_cmd_upper = raw_data.upper()
         if raw_cmd_upper == "STOP":
             self.stop_mode = True
@@ -434,7 +472,7 @@ class PlanningCoordinatorNode(Node):
             self.stop_mode = False
             self.get_logger().info("【外部控制】START！退出 STOP 模式。")
             return
-        
+
         if self.is_stopped:
             return
         try:
@@ -444,7 +482,7 @@ class PlanningCoordinatorNode(Node):
 
                 self.task_queue.put((pick_cmd, place_cmd, False, None))
                 self.get_logger().info(f"【外部指令入队】任务 -> 抓取: {pick_cmd}, 放置: {place_cmd}")
-                
+
                 # 同步占领状态机防止相机乱入
                 if self.current_task_status == "IDLE":
                     self.current_task_status = "PENDING"
@@ -469,7 +507,7 @@ class PlanningCoordinatorNode(Node):
         return tasks
 
     def _refresh_vision(self):
-        """无任务时释放视频订阅。调试预览、正在执行的视觉任务仍需相机。"""
+        """无任务时释放视频订阅。调试预览、正在执行的视觉任务仍需相机."""
         if self.status_pub.get_subscription_count():
             status = String()
             status.data = (f"State: {self.state}, Counter: {self.counter}, "
@@ -632,6 +670,7 @@ def main(args=None):
         coordinator_node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

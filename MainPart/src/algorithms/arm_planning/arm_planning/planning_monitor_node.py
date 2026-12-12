@@ -5,6 +5,7 @@ from std_msgs.msg import String
 from arm_planning.registry import RegistryWatcher
 import json
 
+
 class PlanningMonitorNode(Node):
     def __init__(self):
         super().__init__('planning_monitor_node')
@@ -25,7 +26,7 @@ class PlanningMonitorNode(Node):
         self.timer = self.create_timer(0.5, self.publish_global_status)
 
     def _sync_registry(self, registry):
-        """话题和服务使用同一个注册表快照。断联时清除最后一帧的在线状态。"""
+        """话题和服务使用同一个注册表快照。断联时清除最后一帧的在线状态."""
         arms = {info['name']: info for info in registry.values() if info.get('name')}
         for arm_id in set(self.arm_statuses) - arms.keys():
             del self.arm_statuses[arm_id]
@@ -89,7 +90,7 @@ class PlanningMonitorNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = PlanningMonitorNode()
-    
+
     # 异步架构下，即使使用默认的单线程执行器（SingleThreadedExecutor）也会非常流畅稳定
     try:
         rclpy.spin(node)
@@ -99,6 +100,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

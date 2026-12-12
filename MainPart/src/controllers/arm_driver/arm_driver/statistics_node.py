@@ -8,6 +8,7 @@ import json
 # 导入下位机底层配置读取工具
 from arm_sdk.arm_info import get_arm_info
 
+
 class StatisticsNodeLower(Node):
     def __init__(self):
         super().__init__('statistics_node_lower')
@@ -32,9 +33,7 @@ class StatisticsNodeLower(Node):
         self.timer = self.create_timer(5.0, self.publish_discovered)
 
     def publish_discovered(self):
-        """
-        向全局发布 /arm_discovered 广播，触发上位机对该设备的注册发现
-        """
+        """向全局发布 /arm_discovered 广播，触发上位机对该设备的注册发现."""
         try:
             register_data = {
                 "name": self.robot_name,
@@ -59,6 +58,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

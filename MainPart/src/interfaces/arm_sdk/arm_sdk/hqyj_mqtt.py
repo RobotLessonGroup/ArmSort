@@ -10,13 +10,12 @@ import paho.mqtt.client as mqtt
 
 
 class MQTTClient:
-    """
-    mqtt
-    """
+    """mqtt."""
 
     def __init__(self, target_ip, default_port, sub_topic, pub_topic, q_mqtt_data=None):
         """
-        初始化
+        初始化.
+
         :param target_ip: mqtt服务器IP
         :param default_port: mqtt端口号
         :param sub_topic: sub的topic
@@ -60,7 +59,8 @@ class MQTTClient:
 
     def on_message(self, client, userdata, msg):
         """
-        接收数据
+        接收数据.
+
         :param client: MQTT client实例
         :param userdata:
         :param msg: 接收到的信息
@@ -69,11 +69,10 @@ class MQTTClient:
         pass
         # self.q_mqtt_data.put(json.loads(msg.payload))  # 将接收到的MQTT数据解码后加入消息队列
 
-
-
     def send_mqtt(self, data):
         """
-        发送mqtt
+        发送mqtt.
+
         :param data: 发送的数据
         :return: none
         """
@@ -83,7 +82,7 @@ class MQTTClient:
 
     def arm_servo_control(self, servo_id: list, angle: list, move_time: int):
         """
-        控制机械臂舵机转动到指定角度，并在指定时间内完成。
+        控制机械臂舵机转动到指定角度，并在指定时间内完成.
 
         参数:
             servo_id (list): 舵机 ID 列表。
@@ -131,7 +130,7 @@ class MQTTClient:
 
     def arm_group_control(self, group_id: int, num: int):
         """
-        控制机械臂执行预设动作组。
+        控制机械臂执行预设动作组.
 
         参数:
             group_id (int): 动作组 ID。
@@ -160,11 +159,11 @@ class MQTTClient:
                 "control": True,
                 "data": [
                     {
-                        "data_attr": "group_id", 
+                        "data_attr": "group_id",
                         "data_val": group_id
                     },
                     {
-                        "data_attr": "num", 
+                        "data_attr": "num",
                         "data_val": num
                     }
                 ]

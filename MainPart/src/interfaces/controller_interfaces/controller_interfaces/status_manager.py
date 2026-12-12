@@ -1,5 +1,5 @@
 """
-状态管理器模块 (Status Manager Module)
+状态管理器模块 (Status Manager Module).
 
 此模块专为后续的 GUI 客户端设计，用于改变或查询指定机械臂的状态。
 GUI 应用只需导入本模块，并在对应的操作回调中调用相关函数，
@@ -21,9 +21,10 @@ _clients_cache: Dict[str, rclpy.client.Client] = {}  # 全局客户端缓存
 
 def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) -> bool:
     """
-    修改单个设备状态的独立函数（面向函数设计）。
+    修改单个设备状态的独立函数（面向函数设计）.
+
     适合在 GUI 的按钮或滑块等回调函数中直接调用。
-    
+
     :param node: 调用此函数的 ROS 2 节点实例（通常是 GUI 所在的客户端节点）
     :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
     :param target_status: 目标状态代码 (如 '1'~'5')，状态字符 (如 'AVAILABLE', 'BUSY')，或 'Stop' (急停)
@@ -38,18 +39,18 @@ def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) ->
         return False
 
     topic_name = f'/{arm_id}/arm_status_control'
-    
+
     try:
         # 如果缓存中不存在该 Topic 的发布者，则进行创建
         if topic_name not in _publishers_cache:
             _publishers_cache[topic_name] = node.create_publisher(String, topic_name, 10)
-            
+
         pub = _publishers_cache[topic_name]
-        
+
         msg = String()
         msg.data = str(target_status).strip()
         pub.publish(msg)
-        
+
         node.get_logger().info(f"[GUI 状态管理器] 已发送状态控制指令 -> {topic_name}: {target_status}")
         return True
     except Exception as e:
@@ -62,8 +63,8 @@ def change_arm_status(node: rclpy.node.Node, arm_id: str, target_status: str) ->
 
 def emergency_stop_arm(node: rclpy.node.Node, arm_id: str) -> bool:
     """
-    【急停专用函数】向指定机械臂发布 'Stop' 急停控制消息（面向函数设计）。
-    
+    【急停专用函数】向指定机械臂发布 'Stop' 急停控制消息（面向函数设计）.
+
     :param node: 调用此函数的 ROS 2 节点实例
     :param arm_id: 目标机械臂 ID
     :return: 急停指令发布成功返回 True，失败返回 False
@@ -73,11 +74,12 @@ def emergency_stop_arm(node: rclpy.node.Node, arm_id: str) -> bool:
 
 def get_arm_status(node: rclpy.node.Node, arm_id: str, timeout_sec: float = 1.0) -> str:
     """
-    获取单个设备状态的独立函数（面向函数设计）。
+    获取单个设备状态的独立函数（面向函数设计）.
+
     通过调用 '/{arm_id}/get_arm_status' 服务获取当前状态字。
-    
+
     注意：此函数使用轮询机制等待后台 spin 线程刷新响应，适合配合多线程运行环境（如 GUI 带有 spin 后台线程）使用。
-    
+
     :param node: 调用此函数的 ROS 2 节点实例
     :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
     :param timeout_sec: 服务响应超时时间（秒）
@@ -92,21 +94,21 @@ def get_arm_status(node: rclpy.node.Node, arm_id: str, timeout_sec: float = 1.0)
         return ""
 
     service_name = f'/{arm_id}/get_arm_status'
-    
+
     try:
         if service_name not in _clients_cache:
             _clients_cache[service_name] = node.create_client(Trigger, service_name)
-            
+
         client = _clients_cache[service_name]
-        
+
         # 等待服务上线
         if not client.wait_for_service(timeout_sec=timeout_sec):
             node.get_logger().warn(f"StatusManager: 状态获取服务 {service_name} 未就绪。")
             return ""
-            
+
         request = Trigger.Request()
         future = client.call_async(request)
-        
+
         # 配合后台 spin 线程轮询响应状态
         start_time = time.time()
         while not future.done():
@@ -114,7 +116,7 @@ def get_arm_status(node: rclpy.node.Node, arm_id: str, timeout_sec: float = 1.0)
             if time.time() - start_time > timeout_sec:
                 node.get_logger().error(f"StatusManager: 获取状态服务请求超时 ({service_name})")
                 return ""
-                
+
         response = future.result()
         if response.success:
             return response.message
@@ -131,19 +133,21 @@ def get_arm_status(node: rclpy.node.Node, arm_id: str, timeout_sec: float = 1.0)
 
 class StatusManager:
     """
-    状态管理器类（面向对象设计）。
+    状态管理器类（面向对象设计）.
+
     如果您的 GUI 采用面向对象或类的方式实现，可以实例化此管理类。
     """
+
     def __init__(self, node: rclpy.node.Node):
         """
-        初始化状态管理器。
-        
+        初始化状态管理器.
+
         :param node: 关联 of ROS 2 节点实例。
         """
         self.node = node
         self.publishers: Dict[str, rclpy.publisher.Publisher] = {}
         self.clients: Dict[str, rclpy.client.Client] = {}  # 实例级别的客户端缓存
-        
+
         # 定义标准的状态与代号映射关系（公开状态，供 GUI 生成对应交互组件）
         self.status_mapping = {
             "1": "AVAILABLE",
@@ -160,8 +164,8 @@ class StatusManager:
 
     def get_valid_statuses(self, include_hidden: bool = False) -> List[str]:
         """
-        获取合法的状态字符串列表。
-        
+        获取合法的状态字符串列表.
+
         :param include_hidden: 是否包含隐藏状态（例如 'BUSY', 'Stop'）。默认不包含。
         :return: 状态字符串列表。
         """
@@ -172,8 +176,8 @@ class StatusManager:
 
     def get_valid_codes(self, include_hidden: bool = False) -> List[str]:
         """
-        获取合法的状态代号列表。
-        
+        获取合法的状态代号列表.
+
         :param include_hidden: 是否包含隐藏状态代号（例如 '5', 'Stop'）。默认不包含。
         :return: 状态代号列表。
         """
@@ -184,8 +188,8 @@ class StatusManager:
 
     def change_status(self, arm_id: str, status: str) -> bool:
         """
-        向指定机械臂发布状态变更控制消息。
-        
+        向指定机械臂发布状态变更控制消息.
+
         :param arm_id: 目标机械臂标识（例如 'Arm_A'）
         :param status: 目标状态代码 (如 '1'~'5')，状态字符 (如 'AVAILABLE', 'BUSY')，或 'Stop' (急停)
         :return: 发布成功返回 True，失败返回 False
@@ -214,8 +218,8 @@ class StatusManager:
 
     def emergency_stop(self, arm_id: str) -> bool:
         """
-        【急停专用方法】向指定机械臂发送急停 'Stop' 指令（面向对象设计）。
-        
+        【急停专用方法】向指定机械臂发送急停 'Stop' 指令（面向对象设计）.
+
         :param arm_id: 目标机械臂 ID
         :return: 指令下发成功返回 True，失败返回 False
         """
@@ -223,8 +227,8 @@ class StatusManager:
 
     def get_status(self, arm_id: str, timeout_sec: float = 1.0) -> str:
         """
-        主动获取指定机械臂的当前状态（同步调用设计，配合后台 spin 线程使用）。
-        
+        主动获取指定机械臂的当前状态（同步调用设计，配合后台 spin 线程使用）.
+
         :param arm_id: 目标机械臂 ID（例如 'Arm_A'）
         :param timeout_sec: 服务响应超时时间（秒）
         :return: 成功返回解析后的状态字符串（如 'AVAILABLE', 'BUSY', 'Stop'），失败返回空字符串 ""

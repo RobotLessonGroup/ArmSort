@@ -6,6 +6,7 @@ from std_srvs.srv import Trigger  # 导入 ROS 2 标准服务
 import json
 import time
 
+
 class PlanningPingNode(Node):
     def __init__(self):
         super().__init__('planning_ping_node')
@@ -21,8 +22,8 @@ class PlanningPingNode(Node):
 
         # 3. 不可用状态映射字典（来自于 /{arm_id}/arm_status 话题的数据）
         self.status_mapping = {
-            "2": "OFFLINE", 
-            "3": "MAINTENANCE", 
+            "2": "OFFLINE",
+            "3": "MAINTENANCE",
             "4": "RECOVERY",
             "6": "Stop",
             "Stop": "Stop",
@@ -69,7 +70,7 @@ class PlanningPingNode(Node):
         self.watchdog_timer = self.create_timer(1.0, self.watchdog_callback)
 
     def registry_callback(self, msg):
-        """节点重启时恢复在线设备，其他设备的注册消息不能替代真实的心跳。"""
+        """节点重启时恢复在线设备，其他设备的注册消息不能替代真实的心跳."""
         try:
             for info in json.loads(msg.data).values():
                 if info.get("status") == "online" and info.get("name") not in self.active_pings:
@@ -80,9 +81,7 @@ class PlanningPingNode(Node):
             self.get_logger().warn(f"解析设备列表失败: {exc}")
 
     def arm_discovered_callback(self, msg):
-        """
-        接收注册中心发来的新设备，动态为其建立 Service 心跳客户端与 Topic 状态订阅器
-        """
+        """接收注册中心发来的新设备，动态为其建立 Service 心跳客户端与 Topic 状态订阅器."""
         try:
             data = json.loads(msg.data)
             robot_name = data.get("name")
@@ -94,7 +93,9 @@ class PlanningPingNode(Node):
             if robot_name in self.active_pings:
                 return
 
-            self.get_logger().info(f"【💓 动态监听启动】: 已为 [{robot_name}] 建立心跳及 /{robot_name}/arm_status 监听。")
+            self.get_logger().info(
+                f"【💓 动态监听启动】: 已为 [{robot_name}] 建立心跳及 /{robot_name}/arm_status 监听。"
+            )
 
             # 1. 动态订阅该机械臂专属的状态话题（使用 std_msgs/String 类型）
             # 使用默认参数绑定 robot_name 以避免 Python 闭包的延迟绑定问题
@@ -121,15 +122,13 @@ class PlanningPingNode(Node):
             self.get_logger().error(f"初始化新设备心跳及状态监测失败: {e}")
 
     def arm_status_callback(self, msg, robot_name):
-        """
-        /{robot_name}/arm_status 话题的回调函数，用于实时监测业务层状态。
-        """
+        """/{robot_name}/arm_status 话题的回调函数，用于实时监测业务层状态."""
         try:
             if robot_name not in self.active_pings:
                 return
 
             status_msg = msg.data.strip() if msg.data else ""
-            
+
             # BUSY 是正常运行状态，不触发任务转移。未知消息也不能清除告警。
             if status_msg in ("5", "BUSY"):
                 return
@@ -152,7 +151,7 @@ class PlanningPingNode(Node):
                 # 状态防抖：只有状态实际改变时（例如从 ONLINE 变到 OFFLINE）才发出报警
                 if last_status != status_name:
                     self.get_logger().warn(
-                        f"【⚠️ 机械臂状态切换】: [{robot_name}] 状态变更为不可用状态 [{status_name}] (上报源数据: '{status_msg}')"
+                        f"[{robot_name}] 变为 {status_name}，上报值 {status_msg}"
                     )
                     self.active_pings[robot_name]["last_status"] = status_name
 
@@ -172,9 +171,9 @@ class PlanningPingNode(Node):
                 # 状态恢复：如果之前是不可以状态，现在收到了正常的状态（比如 "1"、"ONLINE" 等非阻断状态）
                 if last_status in self.status_mapping.values() or last_status == "OFFLINE":
                     self.get_logger().info(
-                        f"【🟢 机械臂状态恢复】: [{robot_name}] 已从 [{last_status}] 恢复为可用 (收到数据: '{status_msg}')"
+                        f"[{robot_name}] 从 {last_status} 恢复为可用，上报值 {status_msg}"
                     )
-                    
+
                     info = self.active_pings[robot_name]
                     recovery_data = {
                         "name": robot_name,
@@ -186,16 +185,14 @@ class PlanningPingNode(Node):
                     recovery_msg = String()
                     recovery_msg.data = json.dumps(recovery_data)
                     self.arm_unavailable_pub.publish(recovery_msg)
-                
+
                 self.active_pings[robot_name]["last_status"] = "ONLINE"
 
         except Exception as e:
             self.get_logger().error(f"解析 [{robot_name}] 状态话题报错: {e}")
 
     def gui_status_callback(self, msg):
-        """
-        监听并维护 GUI 的心跳接收
-        """
+        """监听并维护 GUI 的心跳接收."""
         try:
             data = json.loads(msg.data)
             action = data.get("action")
@@ -212,12 +209,10 @@ class PlanningPingNode(Node):
             self.get_logger().error(f"处理 GUI 状态心跳报文失败: {e}")
 
     def send_service_pings(self):
-        """
-        周期性向所有在线机械臂发起 Service 异步呼叫，仅作网络层看门狗，不再混杂业务状态解析
-        """
+        """周期性向所有在线机械臂发起 Service 异步呼叫，仅作网络层看门狗，不再混杂业务状态解析."""
         for robot_name, info in list(self.active_pings.items()):
             client = info["ping_client"]
-            
+
             if client.service_is_ready():
                 request = Trigger.Request()
                 future = client.call_async(request)
@@ -228,9 +223,7 @@ class PlanningPingNode(Node):
                 self.get_logger().warn(f"[{robot_name}] 的心跳服务连接中/暂不可用...")
 
     def ping_response_callback(self, future, robot_name):
-        """
-        网络呼叫 Response（Pong）回复回调
-        """
+        """网络呼叫 Response（Pong）回复回调."""
         try:
             response = future.result()
             if response and response.success and robot_name in self.active_pings:
@@ -241,7 +234,8 @@ class PlanningPingNode(Node):
 
     def watchdog_callback(self):
         """
-        看门狗检测：
+        看门狗检测：.
+
         1. 机械臂：若某设备超过 10 秒未返回 Response，判定其物理断开（OFFLINE）
         2. GUI窗体：若 GUI 激活但超过 5.0 秒没有发送心跳，判定其离线并发出通知
         """
@@ -313,6 +307,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

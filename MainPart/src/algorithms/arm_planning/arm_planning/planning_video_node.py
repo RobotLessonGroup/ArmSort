@@ -6,11 +6,12 @@ import cv2
 import numpy as np
 import sys
 
-#=========================================================================
+# =========================================================================
 # 全局变量：供主控机其他算法、决策或监控脚本实时导入读取
-#=========================================================================
+# =========================================================================
 latest_cv_image = None  # 提供解码后的 OpenCV 格式 BGR 图像
 current_image = None    # 存储压缩的原始字节数据 (bytes)
+
 
 class ImageSubscriber(Node):
     def __init__(self, topic_name=None, arm_id=None):
@@ -35,8 +36,8 @@ class ImageSubscriber(Node):
 
         # 修改点 2: 订阅 CompressedImage 类型，不再使用 CvBridge
         self.subscription = self.create_subscription(
-            CompressedImage, 
-            self.topic_name, 
+            CompressedImage,
+            self.topic_name,
             self.image_callback,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         )
@@ -50,16 +51,17 @@ class ImageSubscriber(Node):
             np_arr = np.frombuffer(msg.data, np.uint8)
             # 使用 OpenCV 解码为 BGR 图像
             cv_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-            
+
             if cv_image is not None:
                 # 实时更新全局变量
                 latest_cv_image = cv_image
                 current_image = msg.data  # 存储压缩字节流
             else:
                 self.get_logger().warn('图像解码失败')
-            
+
         except Exception as e:
             self.get_logger().error(f'处理压缩图像失败: {e}')
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -75,7 +77,7 @@ def main(args=None):
                 user_arm_id = user_input
         except (KeyboardInterrupt, EOFError):
             pass
-    
+
     minimal_subscriber = ImageSubscriber(arm_id=user_arm_id)
 
     try:
@@ -84,7 +86,7 @@ def main(args=None):
             while rclpy.ok():
                 # 使用 rclpy.spin_once 配合 waitKey 渲染窗口
                 rclpy.spin_once(minimal_subscriber, timeout_sec=0.1)
-                
+
                 if latest_cv_image is not None and latest_cv_image is not displayed:
                     displayed = latest_cv_image
                     try:
@@ -105,6 +107,7 @@ def main(args=None):
         minimal_subscriber.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

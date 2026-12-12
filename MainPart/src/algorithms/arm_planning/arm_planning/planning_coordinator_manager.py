@@ -26,9 +26,7 @@ class PlanningCoordinatorManager(Node):
         self.registry = RegistryWatcher(self, self.update_coordinators)
 
     def update_coordinators(self, registered_arms):
-        """
-        根据最新的注册名单更新节点生命周期
-        """
+        """根据最新的注册名单更新节点生命周期."""
         current_registered_names = set()
         for info in registered_arms.values():
             arm_name = info.get("name")
@@ -49,9 +47,9 @@ class PlanningCoordinatorManager(Node):
             for arm_name in current_registered_names:
                 if arm_name not in self.active_coordinators:
                     self.get_logger().info(f"🆕 发现新注册机械臂: '{arm_name}'，正在初始化规划节点...")
-                    
+
                     node = self._create_unique_node(arm_name)
-                    
+
                     # 注册新节点到当前的全局执行器中
                     self._coordinator_executor.add_node(node)
                     self.active_coordinators[arm_name] = node

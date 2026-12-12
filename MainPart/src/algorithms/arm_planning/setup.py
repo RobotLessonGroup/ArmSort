@@ -26,10 +26,10 @@ setup(
         'console_scripts': [
             # 1. 注册上层动作控制发送端（命令行控制界面）
             'planning_control_node = arm_planning.planning_control_node:main',
-            
+
             # 2. 注册上层状态监控接收端（关节角度与通讯状态接收）
             'planning_monitor_node = arm_planning.planning_monitor_node:main',
-            
+
             # 3. 注册上层视频显示接收端（OpenCV 视频窗口显示）
             'planning_video_node = arm_planning.planning_video_node:main',
 

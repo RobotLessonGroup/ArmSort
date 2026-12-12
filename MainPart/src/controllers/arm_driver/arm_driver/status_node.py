@@ -10,6 +10,7 @@ from functools import partial  # 用于在多设备订阅/服务注册时传递 
 from arm_sdk.hqyj_mqtt import MQTTClient
 from arm_sdk.arm_info import get_arm_info
 
+
 class ArmStatusNode(Node):
     def __init__(self):
         super().__init__('arm_status_node')
@@ -21,9 +22,9 @@ class ArmStatusNode(Node):
         # 修正 "1" 为 "AVAILABLE" 保持与状态管理器一致
         # 新增 "6", "Stop", "STOP" 对急停 Stop 状态的支持
         self.status_mapping = {
-            "1": "AVAILABLE", 
-            "2": "OFFLINE", 
-            "3": "MAINTENANCE", 
+            "1": "AVAILABLE",
+            "2": "OFFLINE",
+            "3": "MAINTENANCE",
             "4": "RECOVERY",
             "5": "BUSY",
             "6": "Stop",
@@ -37,7 +38,7 @@ class ArmStatusNode(Node):
             if isinstance(info, dict) and 'mqtt' in info:
                 normal = info.get('normal', {})
                 mqtt = info.get('mqtt', {})
-                
+
                 arm_id = normal.get('name', 'Arm_A')
                 ip = mqtt.get('ip', '127.0.0.1')
                 port = mqtt.get('port', 1883)
@@ -92,11 +93,9 @@ class ArmStatusNode(Node):
         self.get_logger().info(f"已成功开放机械臂 [{arm_id}] 的状态获取服务通道: {get_status_service}")
 
     def status_control_callback(self, msg: String, arm_id: str):
-        """
-        单设备控制 Topic 的回调函数。当 GUI 界面调用 status_manager 触发本 Topic 时运行。
-        """
+        """单设备控制 Topic 的回调函数。当 GUI 界面调用 status_manager 触发本 Topic 时运行."""
         input_val = msg.data.strip()
-        
+
         # 将接收到的代号映射为具体状态字符 (例如 "2" -> "OFFLINE", "5" -> "BUSY", "Stop" -> "Stop")
         target_status = self.status_mapping.get(input_val, input_val)
         if target_status.upper() == "ONLINE":
@@ -124,9 +123,7 @@ class ArmStatusNode(Node):
         return data['manual_state_val']
 
     def get_status_callback(self, request, response, arm_id: str):
-        """
-        单设备状态获取服务的响应回调函数。
-        """
+        """单设备状态获取服务的响应回调函数."""
         data = self.arms_data.get(arm_id)
         if data:
             effective_status = self._effective_status(data)
@@ -138,12 +135,10 @@ class ArmStatusNode(Node):
         return response
 
     def manual_input_loop(self):
-        """
-        本地手动调试终端：用于在启动节点时通过命令行手动更新状态
-        """
+        """本地手动调试终端：用于在启动节点时通过命令行手动更新状态."""
         import time
         time.sleep(0.5)
-        
+
         while rclpy.ok():
             ids = list(self.arms_data.keys())
             if not ids:
@@ -153,7 +148,7 @@ class ArmStatusNode(Node):
                 print("\n================ 机械臂状态调试终端 ================")
                 for i, aid in enumerate(ids):
                     print(f" [{i+1}] {aid} (当前手动状态: {self.arms_data[aid]['manual_state_val']})")
-                
+
                 choice = input("选择序号 (或输入 exit 退出) >> ").strip()
                 if choice == 'exit':
                     break
@@ -161,9 +156,12 @@ class ArmStatusNode(Node):
                 if choice.isdigit() and 1 <= int(choice) <= len(ids):
                     target = ids[int(choice)-1]
                     # 控制终端增加对 [5]BUSY 和 [6]STOP 的菜单支持
-                    print(f"设置 {target}: [1]AVAILABLE [2]OFFLINE [3]MAINTENANCE [4]RECOVERY [5]BUSY [6]STOP")
+                    print(
+                        f"设置 {target}: [1]AVAILABLE [2]OFFLINE [3]MAINTENANCE "
+                        "[4]RECOVERY [5]BUSY [6]STOP"
+                    )
                     s_idx = input("输入状态数字 >> ").strip()
-                    
+
                     if s_idx in self.status_mapping or s_idx.upper() in ["STOP", "ESTOP"]:
                         if s_idx.upper() in ["STOP", "ESTOP"]:
                             target_status = "Stop"
@@ -183,12 +181,12 @@ class ArmStatusNode(Node):
             js = JointState()
             js.header.stamp = self.get_clock().now().to_msg()
             js.name = data['joint_names']
-            
+
             if effective_status in ("AVAILABLE", "BUSY"):
                 js.position = [1.0] * 6
             else:
                 js.position = [0.0] * 6
-            
+
             data['joint_pub'].publish(js)
 
             # =========================================================================
@@ -203,9 +201,10 @@ class ArmStatusNode(Node):
         for arm_id, data in self.arms_data.items():
             try:
                 data['mqtt'].disconnect()
-            except: 
-                pass
+            except Exception as exc:
+                self.get_logger().warn(f"关闭 {arm_id} 的 MQTT 连接失败: {exc}")
         super().destroy_node()
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -218,6 +217,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

@@ -14,7 +14,8 @@ _MODEL_NET = None
 
 def get_model_path_from_config(config_file=None):
     """
-    解析 config.yml 并尝试获取模型路径。
+    解析 config.yml 并尝试获取模型路径.
+
     如果获取到的是相对路径（如 "best.onnx"），会将其补全为相对于该配置文件目录的绝对路径。
     """
     if config_file is None:
@@ -55,7 +56,8 @@ def get_model_path_from_config(config_file=None):
 
 def load_model(config_file=None):
     """
-    加载模型函数（单例模式，避免重复加载）
+    加载模型函数（单例模式，避免重复加载）.
+
     加载顺序：
     1. 尝试从 config_file (默认 ~/.smartarm/config.yml) 中获取配置路径并加载
     2. 降级尝试：若配置文件不存在或没有路径，自动检索家目录下的 ~/.smartarm/best.onnx
@@ -88,9 +90,7 @@ def load_model(config_file=None):
 
 
 def predict_single_image1(img, model, min_area=20000, conf_threshold=0.75):
-    """
-    对单张传入的图片进行预测，并返回物体对应的四个角及中心点坐标。
-    """
+    """对单张传入的图片进行预测，并返回物体对应的四个角及中心点坐标."""
     height, width = img.shape[:2]
     length = max(height, width)
 
