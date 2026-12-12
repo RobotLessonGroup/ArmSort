@@ -7,8 +7,8 @@ import os
 
 def _fix_cv2_qt_conflict():
     """清除 cv2 注入的错误 QT_QPA_PLATFORM_PLUGIN_PATH"""
-    bad = os.path.expanduser("~/.local/lib/python3.10/site-packages/cv2/qt/plugins")
-    if os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", "").startswith(bad):
+    path = os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", "")
+    if os.path.normpath(path).endswith(os.path.join("", "cv2", "qt", "plugins")):
         del os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"]
 
 
@@ -24,15 +24,53 @@ if PROJECT_ROOT not in sys.path:
 
 # 安全措施：如果桩尚未安装（直接运行 app.py 时），在此安装
 _stub_path = os.path.join(PROJECT_ROOT, "interfaces", "_ros_stub.py")
-if os.path.exists(_stub_path):
+if "rclpy" not in sys.modules and os.path.exists(_stub_path):
     spec = importlib.util.spec_from_file_location("interfaces_ros_stub", _stub_path)
     _stub_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(_stub_mod)
     _stub_mod.install_ros_stub()
 
 from PyQt5.QtWidgets import QApplication
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QObject, pyqtSignal, pyqtSlot
 from main_window import MainWindow
+
+
+class RegistrationDialogs(QObject):
+    """ROS 回调线程只发信号，弹窗创建、关闭均在 Qt 主线程进行。"""
+
+    guide = pyqtSignal(dict)
+    alert = pyqtSignal(dict)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.dialogs = {}
+        self.guide.connect(self.show_guide, Qt.QueuedConnection)
+        self.alert.connect(self.show_alert, Qt.QueuedConnection)
+
+    def _show(self, key, dialog_type, data):
+        if key in self.dialogs:
+            return
+        dialog = dialog_type(data, self.window)
+        self.dialogs[key] = dialog
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.finished.connect(lambda _: self.dialogs.pop(key, None))
+        dialog.accepted.connect(self.window.task_page.refresh)
+        dialog.open()
+
+    @pyqtSlot(dict)
+    def show_guide(self, data):
+        from dialogs.task_assign_dialog import TaskAssignDialog
+        self._show(("guide", data["name"]), TaskAssignDialog, data)
+
+    @pyqtSlot(dict)
+    def show_alert(self, data):
+        from dialogs.task_reassign_dialog import TaskReassignDialog
+        key = ("alert", data["name"])
+        if data.get("action_required") == "cancel_alert":
+            if key in self.dialogs:
+                self.dialogs[key].reject()
+            return
+        self._show(key, TaskReassignDialog, data)
 
 
 def main():
@@ -53,29 +91,21 @@ def main():
     sys.excepthook = excepthook
 
     # 初始化 GUI 注册控制器（后台自动注册 + 心跳 + 引导应答 + 不可用告警）
+    dialogs = RegistrationDialogs(app)
     gui_reg_ctrl = None
     try:
         from interfaces.Communication.gui_registration_controller import GuiRegistrationController
 
-        def _on_guide_received(device_info: dict):
-            """ROS 线程收到引导 → Qt 主线程安全弹出分配任务窗口"""
-            from dialogs.task_assign_dialog import TaskAssignDialog
-            QTimer.singleShot(0, lambda: TaskAssignDialog(device_info).exec_())
-
-        def _on_arm_unavailable(alert_data: dict):
-            """ROS 线程收到不可用告警 → Qt 主线程安全弹出重分配窗口"""
-            from dialogs.task_reassign_dialog import TaskReassignDialog
-            QTimer.singleShot(0, lambda: TaskReassignDialog(alert_data).exec_())
-
         gui_reg_ctrl = GuiRegistrationController(
             window_id="main_gui_window",
-            on_guide_received=_on_guide_received,
-            on_arm_unavailable=_on_arm_unavailable
+            on_guide_received=dialogs.guide.emit,
+            on_arm_unavailable=dialogs.alert.emit
         )
     except Exception as e:
         print(f"[app] GUI 注册控制器初始化失败（可能无 ROS 2 环境）: {e}")
 
     window = MainWindow(gui_reg_ctrl=gui_reg_ctrl)
+    dialogs.window = window
     window.show()
     return app.exec_()
 

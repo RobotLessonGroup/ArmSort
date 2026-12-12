@@ -9,14 +9,12 @@
 与 Controller 部分前端风格保持一致。
 """
 import os
-import sys
-import threading
 from datetime import datetime
 
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QStackedWidget, QButtonGroup, QFrame, QStatusBar,
-    QMessageBox, QApplication, QDialog
+    QMessageBox, QDialog
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
 
@@ -31,8 +29,6 @@ from widgets.task_simulator import TaskSimulator
 
 # ROS 2 接口（绝对导入，与 demo2 / 现有 interfaces 一致）
 import rclpy
-from rclpy.node import Node
-from std_msgs.msg import String
 from SystemStatus.status_manager import StatusManager
 
 # 全面桥接：连接 arm_driver 全部接口（Action / JointState / Video / Registration / Discovery / Ping）
@@ -110,6 +106,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        self.registration_cancelled = False
         self._local_arm_id = "--"
         self._local_arm_info = {}
         self.arm_bridge = None
@@ -133,7 +130,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             )
             if ret == QMessageBox.Yes:
-                QApplication.quit()
+                self.registration_cancelled = True
                 return
 
         self._load_local_arm()
@@ -144,6 +141,10 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._wire_signals()
         self._load_style()
+        # 上位机每 0.5 秒广播一次。连续 3 秒没有广播时清除过期的在线标记。
+        self.connection_timeout = QTimer(self)
+        self.connection_timeout.setSingleShot(True)
+        self.connection_timeout.timeout.connect(lambda: self._on_global_arm_status_received("OFFLINE"))
         self._init_status_timer()
         self._refresh_all()
         QTimer.singleShot(500, self._refresh_all)
@@ -172,9 +173,11 @@ class MainWindow(QMainWindow):
         # 获取底层 Node 供 StatusManager 使用
         self.node = self.arm_bridge.node
         self.status_manager = StatusManager(self.node)
+        self.status_manager.use_topic_cache = not self._is_sim_mode()
 
-        self.task_simulator = TaskSimulator()
-        self.task_simulator.start()
+        self.task_simulator = TaskSimulator() if self._is_sim_mode() else None
+        if self.task_simulator:
+            self.task_simulator.start()
 
         # 桥接回调 → Qt 信号
         self._wire_bridge_callbacks()
@@ -486,7 +489,8 @@ class MainWindow(QMainWindow):
 
     def _on_status_received(self, arm_id: str, status: str):
         """状态反馈回调：更新连接栏"""
-        pass  # _update_status_bar 定时轮询处理
+        if self.status_manager.use_topic_cache:
+            self.status_manager.observe_status(arm_id, status)
 
     def _on_joint_state_received(self, arm_id: str, positions: list):
         """关节状态回调"""
@@ -512,11 +516,14 @@ class MainWindow(QMainWindow):
         self.task_monitor_page.append_log(name, f"收到发现广播 (serial={data.get('serial_no', '?')})")
 
     def _on_global_arm_status_received(self, status: str):
-        """全局在线状态回调 — 收到 /global_arm_status 即表示在线。"""
-        # 能收到消息就表示与下位机连接在线
-        self.online_dot.setProperty("online", "true")
-        self.online_label.setText("在线")
-        self.online_label.setObjectName("StatusOn")
+        online = status.strip().upper() in ("AVAILABLE", "ONLINE", "BUSY")
+        if online:
+            self.connection_timeout.start(3000)
+        else:
+            self.connection_timeout.stop()
+        self.online_dot.setProperty("online", "true" if online else "false")
+        self.online_label.setText("在线" if online else "离线")
+        self.online_label.setObjectName("StatusOn" if online else "StatusOff")
         for w in (self.online_dot, self.online_label):
             w.style().unpolish(w)
             w.style().polish(w)
@@ -534,9 +541,12 @@ class MainWindow(QMainWindow):
         # 订阅本机机械臂的全部 arm_driver 话题
         # (/{arm_id}/arm_status, /{arm_id}/joint_states, /{arm_id}/image_raw/compressed)
         try:
-            self.arm_bridge.watch_arm(self._local_arm_id)
-        except Exception:
-            pass
+            if self.arm_bridge.local_arm_id != self._local_arm_id:
+                self._on_global_arm_status_received("OFFLINE")
+            self.arm_bridge.select_local_arm(self._local_arm_id)
+        except Exception as exc:
+            self._on_global_arm_status_received("OFFLINE")
+            print(f"[MainWindow] 订阅机械臂状态失败: {exc}")
 
         # 更新顶栏机械臂名称
         self.arm_name_label.setText(self._local_arm_id)
@@ -621,11 +631,14 @@ class MainWindow(QMainWindow):
         if ret != QMessageBox.Yes:
             event.ignore()
             return
+        self.connection_timeout.stop()
+        self.status_timer.stop()
         # 停止各页定时器
         for page in (self.overview_page, self.arm_control_page,
                      self.task_monitor_page, self.task_simulator):
             try:
-                page.stop() if page is self.task_simulator else page.close()
+                if page is not None:
+                    page.stop() if page is self.task_simulator else page.close()
             except Exception:
                 pass
         # 停止 ROS 2 全面桥接

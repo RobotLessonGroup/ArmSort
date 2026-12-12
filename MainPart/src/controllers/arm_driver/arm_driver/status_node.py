@@ -4,7 +4,6 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger  # 导入标准的触发服务类型，用于“获取/查询”状态
 import threading
-import sys
 from functools import partial  # 用于在多设备订阅/服务注册时传递 arm_id 参数
 
 # 导入底层硬件 SDK 和配置函数
@@ -14,8 +13,8 @@ from arm_sdk.arm_info import get_arm_info
 class ArmStatusNode(Node):
     def __init__(self):
         super().__init__('arm_status_node')
-        # 默认开启手动调试模式，可在终端直接显示控制菜单
-        self.declare_parameter('manual_status', True)
+        # 生产环境使用 MQTT 实际连接状态，调试时可手动开启终端模式。
+        self.declare_parameter('manual_status', False)
         self.manual_status = self.get_parameter('manual_status').get_parameter_value().bool_value
 
         self.arms_data = {}
@@ -64,18 +63,6 @@ class ArmStatusNode(Node):
 
     def setup_single_arm(self, arm_id, ip, port, sub_t, pub_t):
         mqtt_client = MQTTClient(ip, port, sub_t, pub_t)
-        mqtt_client.mqtt_conn_status = "OFFLINE"
-
-        def patch_on_connect(client_obj, userdata, flags, rc):
-            if rc == 0:
-                print(f"\n[系统通知] {arm_id} MQTT连接成功 (rc=0)")
-                mqtt_client.mqtt_conn_status = "AVAILABLE"
-            else:
-                print(f"\n[系统通知] {arm_id} MQTT连接失败 (rc={rc})")
-                mqtt_client.mqtt_conn_status = "OFFLINE"
-
-        mqtt_client.client.on_connect = patch_on_connect
-
         # 注册该机械臂的基础结构体与发布者
         self.arms_data[arm_id] = {
             'mqtt': mqtt_client,
@@ -112,6 +99,8 @@ class ArmStatusNode(Node):
         
         # 将接收到的代号映射为具体状态字符 (例如 "2" -> "OFFLINE", "5" -> "BUSY", "Stop" -> "Stop")
         target_status = self.status_mapping.get(input_val, input_val)
+        if target_status.upper() == "ONLINE":
+            target_status = "AVAILABLE"
 
         # 兼容不区分大小写的急停输入控制，直接格式化为标准的 "Stop"
         if input_val.upper() in ["STOP", "ESTOP"]:
@@ -129,21 +118,18 @@ class ArmStatusNode(Node):
                 f"[Topic 控制失败] 尝试向 {arm_id} 写入非法状态字: {msg.data}"
             )
 
+    def _effective_status(self, data):
+        if not self.manual_status and data['mqtt'].mqtt_conn_status == "OFFLINE":
+            return "OFFLINE"
+        return data['manual_state_val']
+
     def get_status_callback(self, request, response, arm_id: str):
         """
         单设备状态获取服务的响应回调函数。
         """
         data = self.arms_data.get(arm_id)
         if data:
-            # 统一计算实际生效状态，保证服务反馈与话题内容一致
-            if self.manual_status:
-                effective_status = data['manual_state_val']
-            else:
-                if data['mqtt'].mqtt_conn_status == "OFFLINE":
-                    effective_status = "OFFLINE"
-                else:
-                    effective_status = data['manual_state_val']
-            
+            effective_status = self._effective_status(data)
             response.success = True
             response.message = effective_status  # 返回状态字符串，例如 "BUSY" 或 "Stop"
         else:
@@ -193,28 +179,12 @@ class ArmStatusNode(Node):
 
     def timer_callback(self):
         for arm_id, data in self.arms_data.items():
-            # =========================================================================
-            # 1. 计算当前实际生效的状态值 (Effective Status)
-            # 统一手动调试模式与 MQTT 硬件模式的逻辑分支，防止非手动模式下忽略 Stop/BUSY 指令
-            # =========================================================================
-            if self.manual_status:
-                effective_status = data['manual_state_val']
-            else:
-                if data['mqtt'].mqtt_conn_status == "OFFLINE":
-                    effective_status = "OFFLINE"
-                else:
-                    # 如果硬件 MQTT 连接在线，则依据控制通道赋予的状态（如 Stop 或 BUSY）进行渲染
-                    effective_status = data['manual_state_val']
-
-            # =========================================================================
-            # 2. 关节数据发布
-            # 关节位置根据 effective_status 进行统一的兼容性输出
-            # =========================================================================
+            effective_status = self._effective_status(data)
             js = JointState()
             js.header.stamp = self.get_clock().now().to_msg()
             js.name = data['joint_names']
             
-            if effective_status == "AVAILABLE":
+            if effective_status in ("AVAILABLE", "BUSY"):
                 js.position = [1.0] * 6
             else:
                 js.position = [0.0] * 6
@@ -232,7 +202,7 @@ class ArmStatusNode(Node):
     def destroy_node(self):
         for arm_id, data in self.arms_data.items():
             try:
-                data['mqtt'].client.disconnect()
+                data['mqtt'].disconnect()
             except: 
                 pass
         super().destroy_node()
@@ -246,7 +216,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

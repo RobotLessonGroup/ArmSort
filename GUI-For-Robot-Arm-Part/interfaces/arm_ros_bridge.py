@@ -29,18 +29,19 @@ import sys
 import json
 import threading
 import time
-from typing import Optional, Dict, List, Callable, Any
+from typing import Optional, Dict, Callable
 
 # ── ROS 2 核心 ──────────────────────────────────────────────
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.executors import SingleThreadedExecutor, MultiThreadedExecutor
 from rclpy.callback_groups import ReentrantCallbackGroup
 
 # ── 标准消息类型 ────────────────────────────────────────────
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from sensor_msgs.msg import JointState, CompressedImage, Image
+from sensor_msgs.msg import JointState, CompressedImage
 
 # ── Action 类型 (可选，来自 MainPart arm_interfaces) ─────────
 try:
@@ -83,6 +84,7 @@ class ArmRosBridge:
         # 缓存
         self._subs: Dict[str, object] = {}          # arm_id -> status subscription
         self._joint_subs: Dict[str, object] = {}    # arm_id -> joint_state subscription
+        self._video_enabled = True
         self._video_subs: Dict[str, object] = {}    # arm_id -> video subscription
         self._action_clients: Dict[str, ActionClient] = {}  # arm_id -> ActionClient
         self._ping_clients: Dict[str, object] = {}  # arm_id -> ping service client
@@ -139,6 +141,8 @@ class ArmRosBridge:
         if self._spin_thread and self._spin_thread.is_alive():
             self._spin_thread.join(timeout=2.0)
         try:
+            if self._executor:
+                self._executor.shutdown()
             if self._node:
                 self._node.destroy_node()
         except Exception:
@@ -168,9 +172,9 @@ class ArmRosBridge:
         try:
             data = get_arm_info()
             normal = data.get('normal', {}) if isinstance(data, dict) else {}
-            self._local_arm_id = normal.get('name', 'Arm_A')
+            self._local_arm_id = normal.get('name') or '--'
         except Exception:
-            self._local_arm_id = 'Arm_A'
+            self._local_arm_id = '--'
 
     # ══════════════════════════════════════════════════════════
     # 全局话题订阅
@@ -229,23 +233,23 @@ class ArmRosBridge:
             self._node.get_logger().warn(f'解析 /arm_discovered 失败: {e}')
 
     def _on_global_arm_status_msg(self, msg: String):
-        """处理 /global_arm_status 消息。
-
-        能收到此消息即表示与下位机连接在线。
-        消息为 JSON 格式，包含各机械臂的连接状态。
-        """
-        self._node.get_logger().info(f'收到 /global_arm_status')
+        """全局消息可能只包含别的机械臂，不可据此认定本机在线。"""
         try:
             data = json.loads(msg.data)
-            # 提取本机 arm 的连接状态
-            local = data.get(self._local_arm_id, {})
-            connection = local.get('connection', 'AVAILABLE')
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):
             data = {}
-            connection = 'AVAILABLE'
-
+        local = data.get(self._local_arm_id) if isinstance(data, dict) else None
+        connection = local.get('connection') if isinstance(local, dict) else None
         if self.on_global_arm_status:
-            self.on_global_arm_status(connection)
+            self.on_global_arm_status(connection if isinstance(connection, str) else 'OFFLINE')
+
+    def select_local_arm(self, arm_id):
+        """本机重新注册后移除旧订阅，并同步全局状态的查询键。"""
+        if arm_id != self._local_arm_id:
+            self.unwatch_arm(self._local_arm_id)
+            self._local_arm_id = arm_id
+        if arm_id and arm_id != "--":
+            self.watch_arm(arm_id)
 
     # ══════════════════════════════════════════════════════════
     # 单臂话题订阅
@@ -282,13 +286,29 @@ class ArmRosBridge:
             )
             self._node.get_logger().info(f'已订阅: {joint_topic}')
 
-        # ── 视频流话题 ──
+        if self._video_enabled:
+            self._subscribe_video(arm_id)
+
+    def set_video_enabled(self, enabled):
+        self._video_enabled = enabled
+        if not self._running:
+            return
+        if enabled:
+            for arm_id in self._subs:
+                self._subscribe_video(arm_id)
+        else:
+            for sub in self._video_subs.values():
+                self._node.destroy_subscription(sub)
+            self._video_subs.clear()
+
+    def _subscribe_video(self, arm_id):
         video_topic = f'/{arm_id}/image_raw/compressed'
         if arm_id not in self._video_subs:
             self._video_subs[arm_id] = self._node.create_subscription(
                 CompressedImage, video_topic,
                 lambda msg, aid=arm_id: self._on_video_msg(aid, msg),
-                10, callback_group=self._cb_group
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
+                callback_group=self._cb_group
             )
             self._node.get_logger().info(f'已订阅: {video_topic}')
 

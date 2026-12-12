@@ -3,6 +3,7 @@
 布局: 摄像机画面 | 状态列表（可选择切换）
 """
 import json
+from collections import deque
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
@@ -48,7 +49,7 @@ class OverviewPage(QWidget):
         self._current_status: str = "OFFLINE"
 
         # 摄像机画面
-        self._video_frame: bytes | None = None
+        self._video_frames = deque(maxlen=1)
 
         self._build_ui()
         self._start_timer()
@@ -64,7 +65,7 @@ class OverviewPage(QWidget):
         def on_video(arm_id: str, jpeg_bytes: bytes):
             if self._orig_on_video:
                 self._orig_on_video(arm_id, jpeg_bytes)
-            self._video_frame = jpeg_bytes
+            self._video_frames.append((arm_id, jpeg_bytes))
 
         self.arm_bridge.on_video_frame = on_video
 
@@ -233,16 +234,31 @@ class OverviewPage(QWidget):
         self._video_timer = QTimer(self)
         self._video_timer.setInterval(50)
         self._video_timer.timeout.connect(self._refresh_video)
-        self._video_timer.start()
 
     def _refresh(self):
         self._refresh_status()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.arm_bridge:
+            self.arm_bridge.set_video_enabled(True)
+        self._video_timer.start()
+
+    def hideEvent(self, event):
+        self._video_timer.stop()
+        if self.arm_bridge:
+            self.arm_bridge.set_video_enabled(False)
+        self._video_frames.clear()
+        super().hideEvent(event)
+
     def _refresh_video(self):
-        if self._video_frame is not None:
+        if self.isVisible() and self._video_frames:
+            arm_id, jpeg = self._video_frames.pop()
+            if arm_id != self._current_arm_id:
+                return
             try:
                 pixmap = QPixmap()
-                pixmap.loadFromData(self._video_frame)
+                pixmap.loadFromData(bytes(jpeg))
                 if not pixmap.isNull():
                     scaled = pixmap.scaled(
                         self._video_label.width(), self._video_label.height(),

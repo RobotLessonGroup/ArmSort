@@ -54,6 +54,8 @@ def main():
     sys.excepthook = excepthook
 
     window = MainWindow()
+    if window.registration_cancelled:
+        return 0
     window.show()
     return app.exec_()
 

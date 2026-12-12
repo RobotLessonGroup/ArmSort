@@ -6,7 +6,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import Image           # 原生图像消息 [2]
 from sensor_msgs.msg import CompressedImage # 压缩图像消息 [4]
 import cv2
-import numpy as np
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 import sys
 import threading                             # 导入线程库以支持异步采集
 import time
@@ -17,11 +17,14 @@ class SpeedUpImagePublisher(Node):
     def __init__(self):
         super().__init__('speed_up_image_publisher')
         
-        # ------------------ 提速配置 1：一键切换发送格式 ------------------
-        # 如果您要测原生原始图像 /Arm_A/image_raw，请将此项设为 False
-        # 如果您要测网络压缩图像 /Arm_A/image_raw/compressed，请将此项设为 True
-        self.use_compression = True 
-        # ------------------------------------------------------------------
+        self.use_compression = self.declare_parameter('use_compression', True).value
+        fps = self.declare_parameter('video_fps', 30).value
+        self.jpeg_quality = self.declare_parameter('jpeg_quality', 80).value
+        if not 1 <= fps <= 30 or not 1 <= self.jpeg_quality <= 100:
+            raise ValueError('video_fps 应为 1 到 30，jpeg_quality 应为 1 到 100')
+        reliable = self.declare_parameter('video_reliable', True).value
+        qos = QoSProfile(depth=1, reliability=(
+            ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT))
 
         # 获取机械臂配置信息
         try:
@@ -42,8 +45,8 @@ class SpeedUpImagePublisher(Node):
         # 调用系统 v4l2-ctl 工具，强行关闭低光降帧优先权，锁定恒定 30 FPS 输出
         try:
             cmd = ["v4l2-ctl", "-d", f"/dev/video{self.video_device}", "--set-ctrl=exposure_auto_priority=0"]
-            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            self.get_logger().info(f"【成功】已通过 v4l2-ctl 锁死物理硬件帧率，禁止相机低光降帧！")
+            subprocess.run(cmd, capture_output=True, check=True, timeout=3)
+            self.get_logger().info('已关闭相机低光自动降帧')
         except Exception as e:
             self.get_logger().warn(f"【警告】尝试配置 v4l2 恒定帧率失败（请确认已运行 apt install v4l-utils）: {e}")
         # ------------------------------------------------------------------
@@ -51,10 +54,10 @@ class SpeedUpImagePublisher(Node):
         # 确定话题类型与话题名
         if self.use_compression:
             topic_name = f'/{self.arm_name}/image_raw/compressed'
-            self.publisher_ = self.create_publisher(CompressedImage, topic_name, 10)
+            self.publisher_ = self.create_publisher(CompressedImage, topic_name, qos)
         else:
             topic_name = f'/{self.arm_name}/image_raw'
-            self.publisher_ = self.create_publisher(Image, topic_name, 10)
+            self.publisher_ = self.create_publisher(Image, topic_name, qos)
             
         self.get_logger().info(f'图像发布通道已建立: {topic_name}')
         
@@ -73,75 +76,69 @@ class SpeedUpImagePublisher(Node):
         # 多线程异步采集设置 (解耦 I/O 阻塞)
         self.latest_frame = None
         self.running = True
+        self.request_frame = threading.Event()
         self.frame_lock = threading.Lock()
         
         # 开启独立采集线程
         self.capture_thread = threading.Thread(target=self._async_capture_loop, daemon=True)
         self.capture_thread.start()
 
-        # 创建 ROS 定时器（30 FPS 频率发布）
-        self.timer = self.create_timer(1.0 / 30.0, self.timer_callback)
-        self.get_logger().info(f'多线程+硬件锁帧发布节点 [{self.arm_name}] 部署就绪！')
+        self.timer = self.create_timer(1.0 / fps, self.timer_callback)
+        self.get_logger().info(f'相机 {self.arm_name} 发布上限为 {fps} FPS')
 
     def _async_capture_loop(self):
-        """
-        后台线程：不间断从硬件读取最新视频帧，清空延迟缓存
-        """
-        while self.running and rclpy.ok():
-            ret, frame = self.cap.read()
-            if ret:
-                with self.frame_lock:
-                    self.latest_frame = frame
-            else:
-                time.sleep(0.01)
+        """持续排空相机缓存。仅在下游请求新帧时，才将 MJPEG 解码为 BGR。"""
+        try:
+            while self.running and rclpy.ok():
+                if not self.cap.grab():
+                    time.sleep(0.05)
+                    continue
+                if not self.request_frame.is_set():
+                    continue
+                self.request_frame.clear()
+                ok, frame = self.cap.retrieve()
+                if ok:
+                    with self.frame_lock:
+                        self.latest_frame = frame
+        finally:
+            self.cap.release()
 
     def timer_callback(self):
-        """
-        定时器回调：零物理等待，直接发送最新画面
-        """
-        frame = None
         with self.frame_lock:
-            if self.latest_frame is not None:
-                frame = self.latest_frame
+            frame, self.latest_frame = self.latest_frame, None
+        if not self.publisher_.get_subscription_count():
+            self.request_frame.clear()
+            return
+        self.request_frame.set()
+        if frame is None:
+            return
 
-        if frame is not None:
-            try:
-                # 情况 A：发布压缩图像
-                if self.use_compression:
-                    ret_encode, encoded_img = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    if ret_encode:
-                        msg = CompressedImage()
-                        msg.header.stamp = self.get_clock().now().to_msg()
-                        msg.header.frame_id = f'{self.arm_name}_camera_frame'
-                        msg.format = "jpeg"
-                        msg.data = encoded_img.tobytes()
-                        self.publisher_.publish(msg)
-                
-                # 情况 B：发布原始 Raw 图像 [2]
-                else:
-                    # 将 BGR 矩阵打包为原生字节消息 [2]
-                    msg = Image()
-                    msg.header.stamp = self.get_clock().now().to_msg()
-                    msg.header.frame_id = f'{self.arm_name}_camera_frame'
-                    msg.height = frame.shape[0]
-                    msg.width = frame.shape[1]
-                    msg.encoding = 'bgr8'
-                    msg.is_bigendian = 0
-                    msg.step = frame.shape[1] * 3
-                    msg.data = frame.tobytes()
-                    self.publisher_.publish(msg)
-                    
-            except Exception as e:
-                self.get_logger().error(f'图像打包发布失败: {e}')
-        else:
-            pass
+        try:
+            if self.use_compression:
+                ok, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+                if not ok:
+                    return
+                msg = CompressedImage()
+                msg.format = "jpeg"
+                msg.data = encoded.tobytes()
+            else:
+                msg = Image()
+                msg.height, msg.width = frame.shape[:2]
+                msg.encoding = 'bgr8'
+                msg.step = msg.width * 3
+                msg.data = frame.tobytes()
+
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = f'{self.arm_name}_camera_frame'
+            self.publisher_.publish(msg)
+        except Exception as e:
+            self.get_logger().error(f'图像打包发布失败: {e}')
 
     def destroy_node(self):
         self.running = False
-        if self.capture_thread.is_alive():
-            self.capture_thread.join(timeout=1.0)
-        self.cap.release()
+        self.capture_thread.join(timeout=1.0)
         super().destroy_node()
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -152,7 +149,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

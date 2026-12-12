@@ -4,6 +4,8 @@
 - 调用 SystemRegister.Register.create_arm_config 生成并保存配置
 - 参考 demo1.py 的 ArmRegisterWindow
 """
+import re
+
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox,
     QPushButton, QFormLayout, QDateEdit, QMessageBox, QGroupBox
@@ -110,8 +112,8 @@ class RegisterPage(QWidget):
         serial = self.serial_input.text().strip() or None
         date_str = self.date_input.date().toString("yyyy-MM-dd")
 
-        if not name:
-            QMessageBox.warning(self, "提示", "请输入机械臂名称！")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) or name == "arm_default":
+            QMessageBox.warning(self, "名称无效", "请以英文字母开头，仅使用字母、数字和下划线。arm_default 为任务模板保留。")
             return
 
         try:

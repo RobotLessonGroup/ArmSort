@@ -16,7 +16,7 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 import json
-import threading
+from .executor import GuiExecutor
 import time
 
 
@@ -85,10 +85,11 @@ class GuiRegistrationNode(Node):
         """
         try:
             data = json.loads(msg.data)
-            sn = data.get("serial_no")
+            sn = data.get("serial_no") or data.get("name")
             if not sn:
                 return
 
+            data["name"] = data.get("name") or sn
             # 避免对同一设备重复 ACK
             if sn in self._acked_serials:
                 return
@@ -129,14 +130,16 @@ class GuiRegistrationNode(Node):
             if not name:
                 return
 
-            # 避免重复弹窗
-            if sn in self._alerted_serials:
+            key = sn or name
+            status = str(data.get("status", "")).upper()
+            if data.get("action_required") == "cancel_alert" or status in ("AVAILABLE", "ONLINE"):
+                self.clear_alert(key)
+                data["action_required"] = "cancel_alert"
+            elif status in ("BUSY", "5") or key in self._alerted_serials:
                 return
-            self._alerted_serials.add(sn)
-
-            self.get_logger().warn(
-                f"收到机械臂不可用告警: {name} (SN: {sn}) — {data.get('message', '')}"
-            )
+            else:
+                self._alerted_serials.add(key)
+                self.get_logger().warn(f"收到机械臂不可用告警: {name} — {data.get('message', '')}")
 
             if self._on_arm_unavailable:
                 try:
@@ -196,36 +199,16 @@ class GuiRegistrationController:
             on_guide_received=self._on_guide,
             on_arm_unavailable=self._on_arm_unavailable_internal)
 
-        # 后台线程
-        self._stop_event = threading.Event()
-        self._spin_thread = threading.Thread(target=self._spin_loop, daemon=True)
-        self._spin_thread.start()
-
-        # 发送首次注册（等一小段时间让 DDS 就绪）
-        time.sleep(0.3)
+        # 定时器由 ROS wait set 驱动，不需要轮询时间或阻塞 Qt 等待 DDS。
+        self._heartbeat = self.node.create_timer(2.5, self._send_heartbeat)
+        self._runner = GuiExecutor.attach(self.node)
         self._send_registration()
 
-    def _spin_loop(self):
-        """后台 spin + 心跳定时器"""
-        executor = rclpy.executors.SingleThreadedExecutor()
-        executor.add_node(self.node)
-
-        last_heartbeat = 0.0
-        while rclpy.ok() and not self._stop_event.is_set():
-            executor.spin_once(timeout_sec=0.1)
-            now = time.time()
-            # 每 2.5 秒发送一次心跳（ping 节点看门狗阈值为 5.0 秒，2.5s 保证两次机会）
-            if now - last_heartbeat >= 2.5:
-                try:
-                    self.node.send_heartbeat()
-                    self._heartbeat_count += 1
-                    self._last_heartbeat_time = now
-                    self._registered = True
-                except Exception:
-                    pass
-                last_heartbeat = now
-
-        executor.remove_node(self.node)
+    def _send_heartbeat(self):
+        self.node.send_heartbeat()
+        self._heartbeat_count += 1
+        self._last_heartbeat_time = time.time()
+        self._registered = True
 
     def _on_guide(self, device_info: dict):
         """ROS 线程收到引导 → 转发给外部回调"""
@@ -281,17 +264,5 @@ class GuiRegistrationController:
 
     def destroy(self):
         """关闭 GUI 前调用：发送注销 + 清理线程"""
-        # 发送注销报文
-        try:
-            self.node.send_unregister()
-        except Exception:
-            pass
-        # 停止后台线程
-        self._stop_event.set()
-        if self._spin_thread.is_alive():
-            self._spin_thread.join(timeout=2.0)
-        # 销毁节点
-        try:
-            self.node.destroy_node()
-        except Exception:
-            pass
+        self._runner.detach(self.node, self.node.send_unregister)
+        self._registered = False

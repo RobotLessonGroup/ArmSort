@@ -1,5 +1,6 @@
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage  # 修改点 1: 改为订阅压缩图像消息
 import cv2
 import numpy as np
@@ -36,8 +37,8 @@ class ImageSubscriber(Node):
         self.subscription = self.create_subscription(
             CompressedImage, 
             self.topic_name, 
-            self.image_callback, 
-            10
+            self.image_callback,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         )
         self.get_logger().info(f'已订阅压缩图像话题: {self.topic_name}')
 
@@ -79,11 +80,13 @@ def main(args=None):
 
     try:
         if minimal_subscriber.show_gui:
+            displayed = None
             while rclpy.ok():
                 # 使用 rclpy.spin_once 配合 waitKey 渲染窗口
-                rclpy.spin_once(minimal_subscriber, timeout_sec=0.01)
+                rclpy.spin_once(minimal_subscriber, timeout_sec=0.1)
                 
-                if latest_cv_image is not None:
+                if latest_cv_image is not None and latest_cv_image is not displayed:
+                    displayed = latest_cv_image
                     try:
                         # 加上窗口标题，方便区分多机
                         cv2.imshow(f"ROS2 View [{minimal_subscriber.arm_id}]", latest_cv_image)
@@ -91,7 +94,7 @@ def main(args=None):
                             break
                     except Exception as e:
                         minimal_subscriber.get_logger().warn(f'窗口渲染失败: {e}')
-                        minimal_subscriber.show_gui = False
+                        break
         else:
             rclpy.spin(minimal_subscriber)
 
@@ -100,7 +103,8 @@ def main(args=None):
     finally:
         cv2.destroyAllWindows()
         minimal_subscriber.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

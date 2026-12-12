@@ -137,6 +137,9 @@ class StatusManager:
         :param node: 关联的 ROS 2 节点实例。
         """
         self.node = node
+        self.use_topic_cache = False
+        self._latest = {}
+        self._pending = {}
         self.publishers: Dict[str, rclpy.publisher.Publisher] = {}
         self.clients: Dict[str, rclpy.client.Client] = {}  # 新增：实例级别的客户端缓存
         
@@ -207,6 +210,40 @@ class StatusManager:
             self.node.get_logger().error(f"StatusManager: 实例指令下发失败 {topic_name}: {e}")
             return False
 
+    def observe_status(self, arm_id, status):
+        """在 Qt 线程接收话题缓存，过时的服务结果不得覆盖新状态。"""
+        self._latest[arm_id] = (time.monotonic(), status)
+        pending = self._pending.pop(arm_id, None)
+        if pending and not pending[1].done():
+            pending[1].cancel()
+
+    def _read_cached(self, arm_id):
+        now = time.monotonic()
+        cached = self._latest.get(arm_id)
+        if cached and now - cached[0] < 1.5:
+            return cached[1]
+
+        if arm_id in self._pending:
+            started, future = self._pending[arm_id]
+            if not future.done() and now - started < 2.0:
+                return ""
+            del self._pending[arm_id]
+            if not future.done():
+                future.cancel()
+            elif now - started < 2.0:
+                response = future.result()
+                if response and response.success:
+                    self.observe_status(arm_id, response.message)
+                    return response.message
+
+        service = f'/{arm_id}/get_arm_status'
+        if service not in self.clients:
+            self.clients[service] = self.node.create_client(Trigger, service)
+        client = self.clients[service]
+        if client.service_is_ready():
+            self._pending[arm_id] = (now, client.call_async(Trigger.Request()))
+        return ""
+
     def get_status(self, arm_id: str, timeout_sec: float = 1.0) -> str:
         """
         主动获取指定机械臂的当前状态（同步调用设计，配合后台 spin 线程使用）。
@@ -218,6 +255,13 @@ class StatusManager:
         if not arm_id:
             self.node.get_logger().warn("StatusManager: 无效的机械臂 ID。")
             return ""
+
+        if self.use_topic_cache:
+            try:
+                return self._read_cached(arm_id)
+            except Exception as exc:
+                self.node.get_logger().warn(f"读取 {arm_id} 状态失败: {exc}")
+                return ""
 
         service_name = f'/{arm_id}/get_arm_status'
 

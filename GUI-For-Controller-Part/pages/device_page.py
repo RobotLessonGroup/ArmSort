@@ -33,22 +33,24 @@ class DevicePage(QWidget):
     monitor_requested = pyqtSignal(str)  # 请求跳转到实时监控页 (arm_name)
     _topic_data_ready = pyqtSignal(dict)  # 内部：ROS 线程 → GUI 线程安全传递数据
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, status_ctrl=None):
         super().__init__(parent)
         self.arms_data: dict = {}
         self._arms_ctrl: ArmsListController = None
-        self._status_ctrl: GlobalStatusController = None
-
-        self._init_status_ctrl()
+        self._owns_status = status_ctrl is None
+        self._status_ctrl = status_ctrl
+        if self._owns_status:
+            self._init_status_ctrl()
         self._build_ui()
-        self._init_arms_controller()
         # 跨线程信号：ROS 线程回调 → GUI 线程更新表格
-        self._topic_data_ready.connect(self._on_gui_thread_update)
+        self._topic_data_ready.connect(self._on_gui_thread_update, Qt.QueuedConnection)
+        self._init_arms_controller()
         # 每 5 秒自动刷新设备列表 + 机械臂状态
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(5000)
         self._refresh_timer.timeout.connect(self.refresh)
-        self._refresh_timer.start()
+        if status_ctrl is None:
+            self._refresh_timer.start()  # 独立使用时自行刷新，否则由主窗口驱动
 
     def _init_status_ctrl(self):
         """初始化全局状态控制器（参考 MainPart planning_monitor_node.py）"""
@@ -147,11 +149,10 @@ class DevicePage(QWidget):
           2. 回退到服务调用 (get_registered_arms)
         """
         if self._arms_ctrl:
-            cached = self._arms_ctrl.get_cached_arms()
-            if cached:
-                self.arms_data = cached
-                self._populate_table()
-                return
+            self._arms_ctrl.request_if_needed()
+            self.arms_data = self._arms_ctrl.get_cached_arms()
+            self._populate_table()
+            return
 
         # 回退：通过 /get_registered_arms 服务拉取
         try:
@@ -163,6 +164,8 @@ class DevicePage(QWidget):
 
     def _populate_table(self):
         """根据 self.arms_data 填充表格"""
+        if self._status_ctrl:
+            self._status_ctrl.prepare_controls(info.get("name") for info in self.arms_data.values())
         self.table.setRowCount(0)
         for sn, info in self.arms_data.items():
             row = self.table.rowCount()
@@ -365,63 +368,23 @@ class DevicePage(QWidget):
     # Coordinator 收到 STOP 后会清空任务队列并重置状态机。
     # ═══════════════════════════════════════════════════════════════
     def _emergency_stop(self, arm_name: str, parent_dialog: QDialog = None):
-        """急停：发布 STOP 到 /{arm_name}/arm_status_control，立即中断所有动作"""
-        self._publish_arm_status_control(arm_name, "STOP", "急停")
-        QMessageBox.information(
-            parent_dialog or self, "急停",
-            f"已向 {arm_name} 发送急停指令。\n机械臂状态将被设为 STOP，动作立即中断。"
-        )
+        self._publish_arm_status_control(arm_name, "STOP", "急停", parent_dialog)
 
     def _release_emergency_stop(self, arm_name: str, parent_dialog: QDialog = None):
-        """解除急停：发布 "1" (AVAILABLE) 到 /{arm_name}/arm_status_control"""
-        self._publish_arm_status_control(arm_name, "1", "解除急停")
-        QMessageBox.information(
-            parent_dialog or self, "解除急停",
-            f"已向 {arm_name} 发送解除急停指令。\n机械臂状态将被恢复为 AVAILABLE。"
-        )
+        self._publish_arm_status_control(arm_name, "1", "解除急停", parent_dialog)
 
-    def _publish_arm_status_control(self, arm_name: str, code: str, action_name: str):
-        """
-        向 /{arm_name}/arm_status_control 话题发布状态码。
-        参考 MainPart arm_driver/status_node.py status_mapping:
-          "1" -> AVAILABLE, "2" -> OFFLINE, "3" -> MAINTENANCE,
-          "4" -> RECOVERY, "5" -> BUSY
-        急停使用 "STOP" 字符串，需要 MainPart status_mapping 中新增 "STOP": "STOP" 条目。
-        """
-        import rclpy
-        from rclpy.node import Node
-        from std_msgs.msg import String
-
-        need_shutdown = False
-        if not rclpy.ok():
-            rclpy.init()
-            need_shutdown = True
-
+    def _publish_arm_status_control(self, arm_name, code, action_name, dialog):
         try:
-            temp_node = Node('gui_emergency_control')
-            topic = f'/{arm_name}/arm_status_control'
-            pub = temp_node.create_publisher(String, topic, 10)
-
-            import time
-            time.sleep(0.3)  # 等待 DDS 发现
-
-            msg = String()
-            msg.data = code
-            pub.publish(msg)
-            temp_node.get_logger().info(
-                f"[{action_name}] 已发布状态码 {code} -> {topic}"
-            )
-            print(f"[DevicePage] {action_name}: {arm_name} -> {topic} (code={code})")
-
-            # 再给一点时间确保消息发出
-            time.sleep(0.2)
-            temp_node.destroy_node()
-        except Exception as e:
-            print(f"[DevicePage] {action_name} 失败: {e}")
-            raise
-        finally:
-            if need_shutdown:
-                rclpy.shutdown()
+            if not self._status_ctrl:
+                raise RuntimeError("状态控制器未连接")
+            self._status_ctrl.publish_control(arm_name, code)
+        except Exception as exc:
+            QMessageBox.warning(dialog or self, f"{action_name}发送失败", str(exc))
+            return
+        QMessageBox.information(
+            dialog or self, action_name,
+            f"已向 {arm_name} 发布{action_name}请求，请核实设备状态。"
+            "软件指令不能保证立即中断已下发的动作。")
 
     def _goto_monitor(self, arm_name: str, dialog: QDialog):
         """跳转到实时监控页"""
@@ -460,7 +423,7 @@ class DevicePage(QWidget):
                 self._arms_ctrl.destroy()
             except Exception:
                 pass
-        if self._status_ctrl:
+        if self._owns_status and self._status_ctrl:
             try:
                 self._status_ctrl.destroy()
             except Exception:

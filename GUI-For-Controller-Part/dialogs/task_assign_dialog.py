@@ -1,22 +1,14 @@
 """
 新设备注册 + 直接分配任务弹窗
 """
-import os
-import yaml
+import copy
+from task_store import TASK_ERRORS, read_tasks, save_changes
+from pages.task_page import TaskEditDialog, _reorder_task
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QGroupBox, QFormLayout, QTableWidget, QTableWidgetItem,
-    QHeaderView, QMessageBox, QLineEdit, QSpinBox, QComboBox
+    QHeaderView, QMessageBox
 )
-from PyQt5.QtCore import Qt
-
-TASK_YAML_PATH = os.path.expanduser("~/.smartarm/arm_tasks.yml")
-
-TASK_FIELDS = [
-    ("task_id", "任务ID"), ("action", "动作"), ("target_item", "目标物品"),
-    ("target_class_id", "目标类别"), ("target_place", "目标位置"),
-    ("speed", "速度"), ("description", "描述"),
-]
 
 
 class TaskAssignDialog(QDialog):
@@ -26,11 +18,18 @@ class TaskAssignDialog(QDialog):
         super().__init__(parent)
         self._device = device_info
         self._arm_name = device_info.get("name", device_info.get("serial_no", "unknown"))
-        self._tasks = []
+        try:
+            self._snapshot = read_tasks()
+            self._tasks = copy.deepcopy(self._snapshot.get(self._arm_name, []))
+        except TASK_ERRORS as exc:
+            self._snapshot = None
+            self._tasks = []
+            self._error = str(exc)
         self.setWindowTitle(f"注册并分配任务 — {self._arm_name}")
         self.setMinimumSize(600, 560)
         self._build_ui()
         self._populate_info()
+        self._refresh_table()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -55,6 +54,7 @@ class TaskAssignDialog(QDialog):
         self.task_table.setHorizontalHeaderLabels(["任务ID", "动作", "目标物品", "目标位置"])
         self.task_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.task_table.verticalHeader().setVisible(False)
+        self.task_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.task_table.setMaximumHeight(160)
         tv.addWidget(self.task_table)
 
@@ -104,8 +104,7 @@ class TaskAssignDialog(QDialog):
             self.task_table.setItem(i, 3, QTableWidgetItem(str(t.get("target_place", ""))))
 
     def _add_task(self):
-        from interfaces.YOLO.labels import get_labels
-        dlg = _TaskEditInline(list(get_labels()), parent=self)
+        dlg = TaskEditDialog(self)
         if dlg.exec_() != QDialog.Accepted:
             return
         task = dlg.get_task()
@@ -119,8 +118,7 @@ class TaskAssignDialog(QDialog):
         row = self.task_table.currentRow()
         if row < 0 or row >= len(self._tasks):
             return
-        from interfaces.YOLO.labels import get_labels
-        dlg = _TaskEditInline(list(get_labels()), task=self._tasks[row], parent=self)
+        dlg = TaskEditDialog(self, task=self._tasks[row])
         if dlg.exec_() != QDialog.Accepted:
             return
         task = dlg.get_task()
@@ -137,96 +135,11 @@ class TaskAssignDialog(QDialog):
         self._refresh_table()
 
     def _on_confirm(self):
-        existing = {}
-        if os.path.exists(TASK_YAML_PATH):
-            try:
-                with open(TASK_YAML_PATH, "r", encoding="utf-8") as f:
-                    existing = yaml.safe_load(f) or {}
-            except Exception:
-                pass
-        if not isinstance(existing, dict):
-            existing = {}
-
-        from pages.task_page import _reorder_task
-        # 确保新任务有 active 字段
-        for t in self._tasks:
-            if "active" not in t:
-                t["active"] = True
-        existing[self._arm_name] = [_reorder_task(t) for t in self._tasks]
-
-        os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
-        with open(TASK_YAML_PATH, "w", encoding="utf-8") as f:
-            yaml.safe_dump(existing, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-
+        if self._snapshot is None:
+            QMessageBox.warning(self, "无法读取任务", self._error)
+            return
+        changes = {self._arm_name: [_reorder_task(t) for t in self._tasks]}
+        if not save_changes(self, changes, self._snapshot):
+            return
         QMessageBox.information(self, "注册成功", f"已注册 {self._arm_name} 并保存 {len(self._tasks)} 个任务。")
         self.accept()
-
-
-class _TaskEditInline(QDialog):
-    """内联任务编辑弹窗"""
-
-    def __init__(self, label_names: list, task: dict = None, parent=None):
-        super().__init__(parent)
-        self._label_names = label_names
-        self.setWindowTitle("编辑任务" if task else "新增任务")
-        self.setMinimumWidth(400)
-        self._widgets = {}
-        self._build_ui()
-        if task:
-            self._load(task)
-
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
-        layout.setContentsMargins(20, 16, 20, 16)
-        form = QFormLayout()
-        form.setSpacing(8)
-        for key, label in TASK_FIELDS:
-            if key == "target_class_id":
-                w = QComboBox()
-                for i, name in enumerate(self._label_names):
-                    w.addItem(f"[{i}] {name}", i)
-            elif key in ("target_place", "speed"):
-                w = QSpinBox()
-                w.setRange(0, 9999)
-            else:
-                w = QLineEdit()
-            self._widgets[key] = w
-            form.addRow(f"{label}:", w)
-        layout.addLayout(form)
-        from PyQt5.QtWidgets import QDialogButtonBox
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
-
-    def _load(self, task: dict):
-        for key, _ in TASK_FIELDS:
-            val = task.get(key, "")
-            w = self._widgets[key]
-            if key == "target_class_id":
-                try:
-                    cid = int(val)
-                    if 0 <= cid < len(self._label_names):
-                        w.setCurrentIndex(cid)
-                except (ValueError, TypeError):
-                    pass
-            elif key in ("target_place", "speed"):
-                try:
-                    w.setValue(int(val))
-                except (ValueError, TypeError):
-                    pass
-            else:
-                w.setText(str(val) if val else "")
-
-    def get_task(self) -> dict:
-        task = {}
-        for key, _ in TASK_FIELDS:
-            w = self._widgets[key]
-            if key == "target_class_id":
-                task[key] = w.currentData()
-            elif key in ("target_place", "speed"):
-                task[key] = w.value()
-            else:
-                task[key] = w.text().strip()
-        return task

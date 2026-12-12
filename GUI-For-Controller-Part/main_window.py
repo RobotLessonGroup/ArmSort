@@ -6,14 +6,12 @@
 - 状态栏：ROS2 状态、统计信息
 """
 import os
-import sys
+import yaml
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
-    QStackedWidget, QButtonGroup, QFrame, QStatusBar, QComboBox,
-    QMessageBox, QApplication
+    QStackedWidget, QButtonGroup, QFrame, QStatusBar, QMessageBox
 )
-from PyQt5.QtCore import Qt, QTimer, QSize
-from PyQt5.QtGui import QIcon, QFont
+from PyQt5.QtCore import Qt, QTimer
 
 from pages.device_page import DevicePage
 from pages.overview_page import OverviewPage
@@ -77,8 +75,8 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.setObjectName("ContentArea")
         self.overview_page = OverviewPage()
-        self.device_page = DevicePage()
-        self.monitor_page = MonitorPage()
+        self.device_page = DevicePage(status_ctrl=self.overview_page.status_ctrl)
+        self.monitor_page = MonitorPage(status_ctrl=self.overview_page.status_ctrl)
         self.task_page = TaskPage()
         self.statistics_page = StatisticsPage()
         self.settings_page = SettingsPage()
@@ -148,7 +146,7 @@ class MainWindow(QMainWindow):
         # 右侧信息
         self.lbl_ros = QLabel("● ROS 2: 未知")
         self.lbl_arm_count = QLabel("已发现: 0 台")
-        self.lbl_pages = QLabel("当前页: 设备管理")
+        self.lbl_pages = QLabel("当前页: 总览")
         self.lbl_time = QLabel("")
         for w in (self.lbl_ros, self.lbl_arm_count, self.lbl_pages, self.lbl_time):
             sb.addPermanentWidget(w)
@@ -180,7 +178,8 @@ class MainWindow(QMainWindow):
 
     def _on_arm_selected(self, sn: str):
         """设备页选择某台机械臂 → 同步监控页"""
-        idx = self.monitor_page.video_arm_combo.findText(sn)
+        name = self.device_page.arms_data.get(sn, {}).get("name", sn)
+        idx = self.monitor_page.video_arm_combo.findText(name)
         if idx >= 0:
             self.monitor_page.video_arm_combo.setCurrentIndex(idx)
 
@@ -213,7 +212,6 @@ class MainWindow(QMainWindow):
 
     def _apply_refresh_interval_from_config(self):
         """启动时从 ~/.smartarm/gui_config.yml 读取刷新间隔"""
-        import os, yaml
         gui_config_path = os.path.expanduser("~/.smartarm/gui_config.yml")
         try:
             if os.path.exists(gui_config_path):
@@ -226,13 +224,13 @@ class MainWindow(QMainWindow):
 
     def _on_refresh_interval_changed(self, seconds: int):
         """设置页修改刷新间隔 → 同步各数据页 + 主窗口自动刷新"""
+        seconds = max(1, min(60, seconds))
         self.auto_refresh_timer.setInterval(seconds * 1000)
         self.device_page.set_refresh_interval(seconds)
         self.statistics_page.set_refresh_interval(seconds)
 
     def _auto_load_model_from_config(self):
         """启动时自动读取 ~/.smartarm/config.yml 并加载模型"""
-        import os, yaml
         config_path = os.path.expanduser("~/.smartarm/config.yml")
         if not os.path.exists(config_path):
             return
@@ -242,8 +240,8 @@ class MainWindow(QMainWindow):
         except Exception:
             return
 
-        model_path = cfg.get("model_path", "")
-        if not model_path:
+        model_path = cfg.get("model_path") if isinstance(cfg, dict) else None
+        if not isinstance(model_path, str) or not model_path:
             return
 
         # 解析路径
@@ -313,8 +311,10 @@ class MainWindow(QMainWindow):
         if ret != QMessageBox.Yes:
             event.ignore()
             return
+        self.auto_refresh_timer.stop()
+        self.status_timer.stop()
         # 关闭各页
-        for page in (self.device_page, self.monitor_page, self.task_page, self.statistics_page):
+        for page in (self.overview_page, self.device_page, self.monitor_page, self.task_page, self.statistics_page):
             try:
                 page.close()
             except Exception:

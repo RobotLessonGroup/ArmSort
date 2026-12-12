@@ -8,22 +8,24 @@
   状态A (空): 绿色勾 + "所有在线机械臂均已注册"
   状态B (检测到): 黄色计数徽章 + 设备列表(名称/IP/状态/快速注册/忽略)
 """
-import os
-import yaml
+import copy
+import logging
+from task_store import (
+    MAX_ACTIVE, TASK_ERRORS, active_count, is_active, read_tasks, save_changes, store, task_path,
+)
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView, QSizePolicy,
     QPushButton, QListWidget, QListWidgetItem, QDialog,
-    QLineEdit, QComboBox, QFormLayout, QDialogButtonBox,
-    QSplitter, QMessageBox, QScrollArea, QCheckBox
+    QComboBox, QSplitter, QMessageBox, QScrollArea, QCheckBox
 )
-from PyQt5.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, pyqtProperty, QSize
+from PyQt5.QtCore import Qt, QTimer, QSize
 from PyQt5.QtGui import QFont, QColor
 
 from interfaces.Communication.status_controller import GlobalStatusController
 
-TASK_YAML_PATH = os.path.expanduser("~/.smartarm/arm_tasks.yml")
+logger = logging.getLogger(__name__)
 
 # ── 莫兰迪色系 ──────────────────────────────────────────────
 MORANDI = {
@@ -100,21 +102,24 @@ class TaskReassignPerTaskDialog(QDialog):
         btn_row.addStretch()
         confirm = QPushButton("确认重分配")
         confirm.setStyleSheet("background: #1890ff; color: #ffffff; border: none; border-radius: 8px; padding: 10px 20px; font-size: 13px; font-weight: 600;")
+        self.confirm = confirm
         confirm.clicked.connect(self._on_confirm)
         btn_row.addWidget(confirm)
         layout.addLayout(btn_row)
 
     def _load_data(self):
-        all_tasks = {}
-        if os.path.exists(TASK_YAML_PATH):
-            try:
-                with open(TASK_YAML_PATH, "r") as f:
-                    data = yaml.safe_load(f) or {}
-                all_tasks = {k: v for k, v in data.items() if isinstance(v, list)}
-            except Exception:
-                pass
-
+        try:
+            all_tasks = read_tasks()
+        except TASK_ERRORS as exc:
+            self._task_layout.addWidget(QLabel(f"任务读取失败: {exc}"))
+            self.confirm.setEnabled(False)
+            return
+        self._snapshot = all_tasks
         self._tasks = all_tasks.get(self._arm_id, [])
+        if not self._tasks:
+            self._task_layout.addWidget(QLabel("当前没有需要转移的任务"))
+            self.confirm.setEnabled(False)
+            return
         # 获取在线臂集合（用于标注）
         online_arms = set()
         parent = self.parent()
@@ -132,12 +137,13 @@ class TaskReassignPerTaskDialog(QDialog):
             if a == self._arm_id:
                 continue
             task_list = all_tasks.get(a, [])
-            active_cnt = sum(1 for t in task_list if t.get("active", True))
+            active_cnt = active_count(task_list)
             target_info.append((a, active_cnt, a in online_arms))
         self._target_arms_info = target_info  # [(name, active_count, is_online), ...]
         self._target_arms = [a for a, _, _ in target_info]
 
         if not self._target_arms:
+            self.confirm.setEnabled(False)
             empty = QLabel("没有其他可用机械臂")
             empty.setAlignment(Qt.AlignCenter)
             empty.setStyleSheet("color: #8c8c8c; padding: 20px;")
@@ -162,7 +168,7 @@ class TaskReassignPerTaskDialog(QDialog):
             rl.itemAt(rl.count()-1).widget().setStyleSheet("color: #8c8c8c; background: transparent;")
 
             combo = QComboBox()
-            for name, active_cnt, is_online in self._target_arms_info:
+            for name, active_cnt, is_online in sorted(self._target_arms_info, key=lambda info: not info[2]):
                 free = 4 - active_cnt
                 online_mark = "🟢" if is_online else "🔴"
                 combo.addItem(f"{online_mark} {name} （活跃 {active_cnt}/4，空闲 {max(0, free)}）", name)
@@ -179,68 +185,27 @@ class TaskReassignPerTaskDialog(QDialog):
             self.accept()
             return
 
-        # 读取现有任务
-        existing = {}
-        if os.path.exists(TASK_YAML_PATH):
-            try:
-                with open(TASK_YAML_PATH, "r") as f:
-                    existing = yaml.safe_load(f) or {}
-            except Exception:
-                pass
-        if not isinstance(existing, dict):
-            existing = {}
+        # 同一任务即使没有 ID 也只移动一次；已停用任务不应因转移而自动启用。
+        incoming = {}
+        for task, combo in zip(self._tasks, self._combos):
+            incoming.setdefault(combo.currentData(), []).append(task)
 
-        # 确保所有现有任务都有 active 字段（兼容旧数据）
-        for arm_tasks in existing.values():
-            if isinstance(arm_tasks, list):
-                for t in arm_tasks:
-                    if isinstance(t, dict) and "active" not in t:
-                        t["active"] = True
-
-        # 按目标分组
-        reassign_map = {}  # target → [task, ...]
-        for i, task in enumerate(self._tasks):
-            if i < len(self._combos):
-                target = self._combos[i].currentData()
-            else:
-                target = self._target_arms[0] if self._target_arms else ""
-            if not target:
-                continue
-            if target not in reassign_map:
-                reassign_map[target] = []
-            reassign_map[target].append(task)
-
-        # 检查每个目标臂的容量，必要时提示停用
-        from pages.task_page import _reorder_task
-        for target, incoming_tasks in reassign_map.items():
-            target_current = existing.get(target, [])
-            target_active = sum(1 for t in target_current if t.get("active", True))
-            incoming_count = len(incoming_tasks)
-            if target_active + incoming_count > 4:
-                excess = target_active + incoming_count - 4
-                to_deactivate = self._select_tasks_to_deactivate(
-                    target_current, target, excess, self
-                )
-                if to_deactivate is None:
-                    return  # 用户取消
-                for idx in to_deactivate:
-                    if 0 <= idx < len(target_current):
-                        target_current[idx]["active"] = False
-
-        # 移除源 arm 的任务
-        existing.pop(self._arm_id, None)
-
-        # 添加到目标 arm，设为活跃
-        for target, tasks in reassign_map.items():
-            if target not in existing:
-                existing[target] = []
-            for t in tasks:
-                t["active"] = True
-            existing[target].extend([_reorder_task(t) for t in tasks])
-
-        os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
-        with open(TASK_YAML_PATH, "w", encoding="utf-8") as f:
-            yaml.safe_dump(existing, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        updates = {self._arm_id: []}
+        for target, tasks in incoming.items():
+            current = copy.deepcopy(self._snapshot[target])
+            if active_count(tasks) > MAX_ACTIVE:
+                QMessageBox.warning(self, "超出限制", "请将活跃任务分配到更多机械臂。")
+                return
+            excess = active_count(current) + active_count(tasks) - MAX_ACTIVE
+            if excess > 0:
+                indices = self._select_tasks_to_deactivate(current, target, excess, self)
+                if indices is None:
+                    return
+                for idx in indices:
+                    current[idx]["active"] = False
+            updates[target] = current + tasks
+        if not save_changes(self, updates, self._snapshot):
+            return
 
         QMessageBox.information(self, "重分配完成", f"已将 {self._arm_id} 的任务分配至其他机械臂。")
         self.accept()
@@ -255,9 +220,7 @@ class TaskReassignPerTaskDialog(QDialog):
     def _select_tasks_to_deactivate(tasks: list, target_arm: str, needed: int, parent=None) -> list:
         """弹出对话框让用户选择要停用的活跃任务。
         返回被选中停用的任务索引列表，若用户取消则返回 None。"""
-        active_tasks = [(i, t) for i, t in enumerate(tasks) if t.get("active", True)]
-        if len(active_tasks) < needed:
-            needed = len(active_tasks)
+        active_tasks = [(i, t) for i, t in enumerate(tasks) if is_active(t)]
 
         dlg = QDialog(parent)
         dlg.setWindowTitle(f"选择要停用的任务 — {target_arm}")
@@ -266,33 +229,11 @@ class TaskReassignPerTaskDialog(QDialog):
         layout.setSpacing(12)
         layout.setContentsMargins(20, 16, 20, 16)
 
-        hint = QLabel(f"⚠ {target_arm} 已有 4 个活跃任务，需要停用至少 {needed} 个以腾出位置。\n请勾选要停用的任务：")
+        hint = QLabel(f"⚠ {target_arm} 已有 {len(active_tasks)} 个活跃任务，需要停用至少 {needed} 个以腾出位置。\n请勾选要停用的任务：")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #d46b08; font-size: 13px; padding: 8px; background: #fff7e6; border-radius: 8px;")
         layout.addWidget(hint)
 
-        table = QTableWidget(len(active_tasks), 2)
-        table.setHorizontalHeaderLabels(["任务ID", "动作"])
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        table.verticalHeader().setVisible(False)
-        table.setEditTriggers(QTableWidget.NoEditTriggers)
-        table.setMaximumHeight(200)
-        checkboxes = []
-        for row, (idx, task) in enumerate(active_tasks):
-            tid = str(task.get("task_id", f"#{idx}"))
-            action = str(task.get("action", "-"))
-            table.setItem(row, 0, QTableWidgetItem(tid))
-            table.setItem(row, 1, QTableWidgetItem(action))
-            # 添加复选框
-            cb_item = QTableWidgetItem("")
-            cb_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            cb_item.setCheckState(Qt.Unchecked)
-            # 用 cellWidget 方式不行，改用另一种方式
-        # 改用 QListWidget + checkboxes
-        layout.removeWidget(table)
-        table.deleteLater()
-
-        from PyQt5.QtWidgets import QCheckBox
         cb_widget = QWidget()
         cb_layout = QVBoxLayout(cb_widget)
         cb_layout.setSpacing(4)
@@ -830,16 +771,18 @@ class OverviewPage(QWidget):
 
         offline_arms = {}  # arm_id → connection status
         online_arms = set()
+        states = {}
         if self.status_ctrl:
             try:
-                for aid, d in self.status_ctrl.get_all_statuses().items():
+                states = self.status_ctrl.get_all_statuses()
+                for aid, d in states.items():
                     conn = d.get("connection", "OFFLINE")
                     arm_status = d.get("arm_status", "")
                     raw = arm_status.strip().lower()
                     if conn == "AVAILABLE":
                         online_arms.add(aid)
                     # 不在线且非忙碌 → 视为离线/异常
-                    if conn != "AVAILABLE" and raw != "busy":
+                    if conn not in ("AVAILABLE", "BUSY") and raw != "busy":
                         offline_arms[aid] = conn
             except Exception:
                 pass
@@ -857,7 +800,7 @@ class OverviewPage(QWidget):
         if not offline_arms:
             self._offline_list.setVisible(False)
             self._offline_empty.setVisible(True)
-            self._offline_empty.setText("✓\n\n所有机械臂均在线上")
+            self._offline_empty.setText("✓\n\n所有机械臂均在线上" if states else "等待设备状态")
             return
 
         self._offline_list.setVisible(True)
@@ -873,123 +816,62 @@ class OverviewPage(QWidget):
         """自动将离线机械臂的活跃任务分配至有空闲位的其他臂。
         仅填充空闲位（<4个活跃任务），不替代已有活跃任务。
         成功后将该臂加入 _auto_reassigned_arms。"""
-        # 1. 读取 YAML
-        all_tasks = {}
-        if os.path.exists(TASK_YAML_PATH):
-            try:
-                with open(TASK_YAML_PATH, "r") as f:
-                    all_tasks = yaml.safe_load(f) or {}
-            except Exception:
-                return
-        if not isinstance(all_tasks, dict):
+        try:
+            data = store.read_task_file(task_path())
+        except TASK_ERRORS as exc:
+            logger.warning("无法读取任务，未进行重分配: %s", exc)
             return
-
-        # 确保所有任务都有 active 字段（兼容旧数据）
-        for arm_tasks_list in all_tasks.values():
-            if isinstance(arm_tasks_list, list):
-                for t in arm_tasks_list:
-                    if isinstance(t, dict) and "active" not in t:
-                        t["active"] = True
-
+        all_tasks = store.task_lists(data)
         arm_tasks = all_tasks.get(arm_id, [])
-        if not isinstance(arm_tasks, list) or not arm_tasks:
-            return  # 该臂无任务
-
-        # 只取活跃任务
-        active_tasks = [t for t in arm_tasks if t.get("active", True)]
-        if not active_tasks:
+        pending = [i for i, task in enumerate(arm_tasks) if is_active(task)]
+        if not pending:
             return
 
-        # 获取在线机械臂集合
-        online_arms = set()
-        if self.status_ctrl:
-            try:
-                for aid, d in self.status_ctrl.get_all_statuses().items():
-                    if d.get("connection") == "AVAILABLE":
-                        online_arms.add(aid)
-            except Exception:
-                pass
+        if not self.status_ctrl:
+            return
+        statuses = self.status_ctrl.get_all_statuses()
+        if statuses.get(arm_id, {}).get("connection") != "OFFLINE":
+            return
 
-        # 读取离线臂的型号（从 YAML _config_ 条目）
-        offline_arm_type = None
-        config_key = f"_config_{arm_id}"
-        if config_key in all_tasks:
-            cfg = all_tasks.get(config_key, {})
-            if isinstance(cfg, dict):
-                offline_arm_type = cfg.get("types_of_robotic_arms", "").strip()
-        # 如果 YAML 配置中没有，尝试从全局状态中读取
-        if not offline_arm_type and self.status_ctrl:
-            try:
-                arm_data = self.status_ctrl.get_all_statuses().get(arm_id, {})
-                offline_arm_type = arm_data.get("types_of_robotic_arms", "").strip()
-            except Exception:
-                pass
+        def arm_type(name):
+            cfg = data.get(f"_config_{name}")
+            model = cfg.get("types_of_robotic_arms") if isinstance(cfg, dict) else None
+            return str(model or statuses.get(name, {}).get("types_of_robotic_arms") or "").strip()
 
-        # 找有空闲位、在线、且同型号的其他臂（活跃任务数 < 4）
-        available = []  # [(arm_name, free_slots), ...]
-        for aid, task_list in all_tasks.items():
-            if aid == arm_id or not isinstance(task_list, list):
+        source_type = arm_type(arm_id)
+        available = []
+        for name, tasks in all_tasks.items():
+            if name == arm_id or statuses.get(name, {}).get("connection") != "AVAILABLE":
                 continue
-            if aid.startswith("_config_"):
-                continue  # 跳过配置条目
-            if aid not in online_arms:
-                continue  # 只分配给在线臂
-            # 型号匹配检查
-            if offline_arm_type:
-                target_type = None
-                target_config_key = f"_config_{aid}"
-                if target_config_key in all_tasks:
-                    target_cfg = all_tasks.get(target_config_key, {})
-                    if isinstance(target_cfg, dict):
-                        target_type = target_cfg.get("types_of_robotic_arms", "").strip()
-                if not target_type and self.status_ctrl:
-                    try:
-                        arm_data = self.status_ctrl.get_all_statuses().get(aid, {})
-                        target_type = arm_data.get("types_of_robotic_arms", "").strip()
-                    except Exception:
-                        pass
-                if target_type and target_type != offline_arm_type:
-                    continue  # 型号不匹配，跳过
-            active_count = sum(1 for t in task_list if t.get("active", True))
-            free = 4 - active_count
-            if free > 0:
-                available.append([aid, free])
+            if source_type and arm_type(name) != source_type:
+                continue
+            if active_count(tasks) < MAX_ACTIVE:
+                available.append(name)
 
-        if not available:
-            return  # 无空闲位
-
-        total_free = sum(slots for _, slots in available)
-        tasks_to_move = active_tasks[:total_free]  # 能放多少放多少
-        if not tasks_to_move:
-            return
-
-        # 2. 轮询分配
-        from pages.task_page import _reorder_task
-        moved_ids = {t.get("task_id") for t in tasks_to_move}
-        arm_idx = 0
-        for task in tasks_to_move:
-            while arm_idx < len(available) and available[arm_idx][1] <= 0:
-                arm_idx += 1
-            if arm_idx >= len(available):
+        # 按位置记录实际移动的任务。旧文件中的 ID 可能缺失或重复。
+        updates = {}
+        moved = set()
+        for i in pending:
+            if not available:
                 break
-            target = available[arm_idx][0]
-            if target not in all_tasks:
-                all_tasks[target] = []
-            all_tasks[target].append(_reorder_task(task))
-            available[arm_idx][1] -= 1
-            arm_idx = (arm_idx + 1) % len(available)
+            target = available.pop(0)
+            if target not in updates:
+                updates[target] = list(all_tasks[target])
+            updates[target].append(arm_tasks[i])
+            moved.add(i)
+            if active_count(updates[target]) < MAX_ACTIVE:
+                available.append(target)
 
-        # 移除已分配的任务
-        all_tasks[arm_id] = [t for t in arm_tasks if t.get("task_id") not in moved_ids]
-        if not all_tasks[arm_id]:
-            all_tasks.pop(arm_id, None)
-
-        # 3. 保存
-        os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
-        with open(TASK_YAML_PATH, "w", encoding="utf-8") as f:
-            yaml.safe_dump(all_tasks, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-
-        self._auto_reassigned_arms.add(arm_id)
+        if not moved:
+            return
+        updates[arm_id] = [task for i, task in enumerate(arm_tasks) if i not in moved]
+        try:
+            store.update_task_lists(updates, task_path(), expected=all_tasks)
+        except TASK_ERRORS as exc:
+            logger.warning("自动重分配未保存: %s", exc)
+            return
+        if len(moved) == len(pending):
+            self._auto_reassigned_arms.add(arm_id)
 
     def _on_reassign_tasks(self, arm_id: str):
         """打开按任务重分配弹窗"""
@@ -1016,16 +898,11 @@ class OverviewPage(QWidget):
                         online.add(aid)
             except Exception:
                 pass
-        configured = set()
-        if os.path.exists(TASK_YAML_PATH):
-            try:
-                with open(TASK_YAML_PATH, "r") as f:
-                    yd = yaml.safe_load(f) or {}
-                for k, v in yd.items():
-                    if not k.startswith("_") and isinstance(v, list):
-                        configured.add(k)
-            except Exception:
-                pass
+        try:
+            configured = set(read_tasks())
+        except TASK_ERRORS as exc:
+            logger.warning("配置读取失败，无法判断注册状态: %s", exc)
+            return
 
         real_unreg = sorted(online - configured - self._ignored_arms)
         all_unreg_names = real_unreg

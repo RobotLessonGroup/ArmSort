@@ -5,6 +5,7 @@ import json  # 用于将任务字典转化为 JSON 字符串传输
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
 from geometry_msgs.msg import Point
 from std_msgs.msg import String
@@ -30,7 +31,7 @@ if DEFAULT_DIR not in sys.path:
 # =========================================================================
 # 多级容错导入：兼容 arm_tsak_info、arm_task_info 及 ~/.smartarm/arm_tasks.py
 # =========================================================================
-from controller_interfaces.arm_tsak_info import get_arm_tasks
+from controller_interfaces.arm_tsak_info import get_arm_tasks, is_active
 from controller_interfaces.predict_single_image import load_model, predict_single_image1
 
 # 定义指令映射（兼容字符型指令和整型指令转化）
@@ -124,8 +125,8 @@ class PlanningCoordinatorNode(Node):
         self.subscription = self.create_subscription(
             CompressedImage, 
             self.topic_name, 
-            self.image_callback, 
-            10,
+            self.image_callback,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
             callback_group=self.image_callback_group
         )
         self.get_logger().info(f'已订阅压缩图像话题: {self.topic_name}')
@@ -215,7 +216,6 @@ class PlanningCoordinatorNode(Node):
         success = False
 
         def goal_response_callback(future):
-            nonlocal success
             goal_handle = future.result()
             if not goal_handle.accepted:
                 self.get_logger().warn(f"[{self.arm_id}] 任务目标被服务端拒绝！")
@@ -536,7 +536,7 @@ class PlanningCoordinatorNode(Node):
 
             tasks = []
             if get_arm_tasks is not None:
-                tasks = get_arm_tasks(self.arm_id)
+                tasks = [t for t in get_arm_tasks(self.arm_id) if is_active(t)]
 
             if not tasks:
                 if self._frame_count % 30 == 0:
@@ -700,7 +700,8 @@ def main(args=None):
         pass
     finally:
         coordinator_node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

@@ -4,9 +4,8 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger  # 用于主动查询服务
 from rclpy.qos import QoSProfile, DurabilityPolicy  # 用于配置历史缓存广播话题
 import json
-import os
-import yaml
-import copy
+from controller_interfaces.arm_tsak_info import is_arm_name, load_all_tasks, register_arm, task_lists
+
 
 class PlanningRegisterNode(Node):
     def __init__(self):
@@ -81,84 +80,14 @@ class PlanningRegisterNode(Node):
         self.get_logger().info('全局数据注册通道、主动查询服务已就绪！')
 
     def _load_configured_arms(self):
-        """
-        从 ~/.smartarm/arm_tasks.yml 加载预置的机械臂标识（即 YAML 顶级键名，如 Arm_A）
-        """
-        yaml_path = os.path.expanduser('~/.smartarm/arm_tasks.yml')
-        configured_arms = {}
-        if not os.path.exists(yaml_path):
-            self.get_logger().warn(f"未找到配置文件: {yaml_path}，将跳过预置设备加载。")
-            return configured_arms
-
-        try:
-            with open(yaml_path, 'r', encoding='utf-8') as f:
-                config_data = yaml.safe_load(f)
-            
-            if isinstance(config_data, dict):
-                for arm_key in config_data.keys():
-                    # 过滤掉默认模板键 "arm_default"，其余顶级键均视为已配置机械臂的名称
-                    if arm_key == "arm_default":
-                        continue
-                    
-                    arm_name = str(arm_key)
-                    configured_arms[arm_name] = {
-                        "name": arm_name,
-                        "status": "offline"
-                    }
-                self.get_logger().info(f"成功载入 {len(configured_arms)} 个已配置机械臂: {list(configured_arms.keys())}")
-            else:
-                self.get_logger().warn(f"配置文件 {yaml_path} 格式异常，顶级结构应为 Dictionary。")
-        except Exception as e:
-            self.get_logger().error(f"解析配置文件 {yaml_path} 失败: {e}")
-        
-        return configured_arms
+        return {
+            name: {"name": name, "status": "offline"}
+            for name in task_lists(load_all_tasks())
+        }
 
     def _auto_register_arm(self, arm_id):
-        """
-        自动注册未配置的机械臂：直接将该机械臂写入 ~/.smartarm/arm_tasks.yml 配置文件中。
-        为了避免没有任务列表的问题，会自动拷贝 'arm_default' 模板，或者以此前已配置的其他机械臂（如 Arm_A）为模板进行拷贝。
-        """
-        yaml_path = os.path.expanduser('~/.smartarm/arm_tasks.yml')
         try:
-            config_data = {}
-            if os.path.exists(yaml_path):
-                with open(yaml_path, 'r', encoding='utf-8') as f:
-                    config_data = yaml.safe_load(f) or {}
-            
-            if not isinstance(config_data, dict):
-                config_data = {}
-
-            # 如果已经存在该配置，则无需重复写入
-            if arm_id in config_data:
-                return True
-
-            # 1. 优先获取默认模板配置
-            default_template = config_data.get("arm_default")
-            
-            # 2. 如果没有 arm_default，寻找其他已经存在配置的机械臂（例如 Arm_A）作为模板拷贝，确保任务列表结构完整
-            if not default_template:
-                for k, v in config_data.items():
-                    if k != "arm_default" and isinstance(v, dict):
-                        default_template = v
-                        break
-            
-            # 3. 兜底，如果还是没有，则使用基础的空任务列表结构
-            if not default_template:
-                default_template = {
-                    "tasks": []
-                }
-
-            new_arm_config = copy.deepcopy(default_template)
-
-            # 将新机械臂写入配置
-            config_data[arm_id] = new_arm_config
-
-            # 确保目录存在并写入配置文件
-            os.makedirs(os.path.dirname(yaml_path), exist_ok=True)
-            with open(yaml_path, 'w', encoding='utf-8') as f:
-                yaml.safe_dump(config_data, f, allow_unicode=True, default_flow_style=False)
-            
-            self.get_logger().info(f"【💾 自动注册成功】: 已直接将新设备 [{arm_id}] 基于模板写入配置文件 {yaml_path}")
+            register_arm(arm_id)
             return True
         except Exception as e:
             self.get_logger().error(f"自动注册机械臂写入配置文件失败: {e}")
@@ -205,13 +134,18 @@ class PlanningRegisterNode(Node):
         """
         try:
             data = json.loads(msg.data)
+            if not isinstance(data, dict):
+                return
             name = data.get("name")
-            serial_no = data.get("serial_no", "unknown_sn")
+            serial_no = data.get("serial_no")
             
             # 如果没有名称，尝试退化使用序列号，确保不崩溃
             arm_id = name if name else serial_no
-            if not arm_id:
+            if not is_arm_name(arm_id):
+                self.get_logger().warn("机械臂名称不符合 ROS 节点和话题命名规则")
                 return
+
+            serial_no = serial_no or arm_id
 
             # 每次收到设备注册消息，都从 yml 重新动态加载配置
             self.configured_arms = self._load_configured_arms()
@@ -261,11 +195,12 @@ class PlanningRegisterNode(Node):
 
                 # 触发监控中心开始针对此新设备的心跳 Ping 呼叫
                 discovered_msg = String()
-                discovered_msg.data = msg.data
+                discovered_msg.data = json.dumps(dict(data, name=arm_id, serial_no=serial_no))
                 self.discovered_pub.publish(discovered_msg)
                 
                 self.publish_registered_arms_list()
             else:
+                previous = self.registered_arms[arm_id].copy()
                 self.registered_arms[arm_id].update({
                     "serial_no": serial_no,
                     "production_date": data.get("production_date", self.registered_arms[arm_id].get("production_date")),
@@ -274,6 +209,9 @@ class PlanningRegisterNode(Node):
                     "port": data.get("port", self.registered_arms[arm_id].get("port")),
                     "status": "online"
                 })
+
+                if previous != self.registered_arms[arm_id]:
+                    self.publish_registered_arms_list()
 
             if is_configured:
                 self.get_logger().info(f"【✓ 设备已在 yml 中配置】: 名称={arm_id} 匹配（或已自动注册）配置文件。")
@@ -323,7 +261,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

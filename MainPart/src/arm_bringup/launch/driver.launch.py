@@ -1,9 +1,10 @@
 import os
 import sys
-import yaml
 
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, TimerAction
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.actions import Node
 
 
@@ -23,13 +24,7 @@ def generate_launch_description():
         print("  注册完成后，重新执行本 launch 文件即可。")
         print("=" * 65)
         print("")
-        input("按 Enter 键退出...")
         sys.exit(1)
-
-    # 读取本机机械臂名称
-    with open(config_path, "r", encoding="utf-8") as f:
-        arm_config = yaml.safe_load(f) or {}
-    robot_name = arm_config.get("normal", {}).get("name", "default_arm")
 
     # 1. 驱动注册上报节点
     register_node = Node(
@@ -43,6 +38,8 @@ def generate_launch_description():
     status_node = Node(
         package='arm_driver',
         executable='status_node',
+        parameters=[{'manual_status': ParameterValue(
+            LaunchConfiguration('manual_status'), value_type=bool)}],
         name='status_node',
         output='screen'
     )
@@ -59,38 +56,25 @@ def generate_launch_description():
     video_node = Node(
         package='arm_driver',
         executable='video_node',
+        parameters=[{
+            'video_fps': ParameterValue(LaunchConfiguration('video_fps'), value_type=int),
+            'jpeg_quality': ParameterValue(LaunchConfiguration('jpeg_quality'), value_type=int),
+            'video_reliable': ParameterValue(
+                LaunchConfiguration('video_reliable'), value_type=bool),
+        }],
         name='video_node',
         output='screen'
     )
 
-    # 5. 统计节点
-    statistics_node = Node(
-        package='arm_driver',
-        executable='statistics_node',
-        name='statistics_node',
-        output='screen'
-    )
-
-    # 6. 启动后执行初始化动作 (command=0: standby_and_release_claw)
-    _script_dir = os.path.dirname(os.path.abspath(__file__))
-    _init_script = os.path.join(_script_dir, '..', 'scripts', 'init_standby_action.py')
-
-    init_action = TimerAction(
-        period=15.0,
-        actions=[
-            ExecuteProcess(
-                cmd=['python3', _init_script, robot_name],
-                output='screen',
-                name='init_standby_action'
-            )
-        ]
-    )
-
+    # 注册中心已提供保留快照，旧版周期广播节点仍可单独启动。
+    # 初始化动作由规划器通过 ROS Action 统一下发，避免定时直发 MQTT 打断任务。
     return LaunchDescription([
+        DeclareLaunchArgument('manual_status', default_value='false'),
+        DeclareLaunchArgument('video_fps', default_value='30'),
+        DeclareLaunchArgument('jpeg_quality', default_value='80'),
+        DeclareLaunchArgument('video_reliable', default_value='true'),
         register_node,
         status_node,
         action_node,
         video_node,
-        statistics_node,
-        init_action
     ])

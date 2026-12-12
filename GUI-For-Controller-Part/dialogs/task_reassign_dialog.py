@@ -3,59 +3,12 @@
 
 当收到 /arm_unavailable_alert 时弹出，将不可用机械臂的任务分配给其他臂。
 """
-import os
-import yaml
-import copy
+from task_store import TASK_ERRORS, read_tasks, save_changes
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QComboBox, QMessageBox
 )
-from PyQt5.QtCore import Qt
-
-TASK_YAML_PATH = os.path.expanduser("~/.smartarm/arm_tasks.yml")
-
-
-def _load_all_task_arms() -> dict:
-    """读取 arm_tasks.yml 中所有任务列表"""
-    if not os.path.exists(TASK_YAML_PATH):
-        return {}
-    try:
-        with open(TASK_YAML_PATH, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-    except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    tasks = {k: v for k, v in data.items() if isinstance(v, list)}
-    # 确保所有任务都有 active 字段（兼容旧数据）
-    for arm, task_list in tasks.items():
-        for task in task_list:
-            if isinstance(task, dict) and "active" not in task:
-                task["active"] = True
-    return tasks
-
-
-def _save_tasks(tasks_data: dict):
-    """保存任务数据，合并已有非任务配置"""
-    existing = {}
-    if os.path.exists(TASK_YAML_PATH):
-        try:
-            with open(TASK_YAML_PATH, "r", encoding="utf-8") as f:
-                existing = yaml.safe_load(f) or {}
-        except Exception:
-            existing = {}
-    if not isinstance(existing, dict):
-        existing = {}
-
-    # 覆盖任务键
-    for arm_name, tasks in tasks_data.items():
-        existing[arm_name] = tasks
-
-    os.makedirs(os.path.dirname(TASK_YAML_PATH), exist_ok=True)
-    with open(TASK_YAML_PATH, "w", encoding="utf-8") as f:
-        yaml.safe_dump(existing, f, default_flow_style=False,
-                       allow_unicode=True, sort_keys=False)
 
 
 class TaskReassignDialog(QDialog):
@@ -64,6 +17,7 @@ class TaskReassignDialog(QDialog):
     def __init__(self, alert_data: dict, parent=None):
         super().__init__(parent)
         self._alert = alert_data
+        self._status_ctrl = getattr(getattr(parent, "overview_page", None), "status_ctrl", None)
         self._unavailable_arm = alert_data.get("name", "unknown")
         self._unavailable_sn = alert_data.get("serial_no", "")
         self._build_ui()
@@ -141,9 +95,25 @@ class TaskReassignDialog(QDialog):
 
         layout.addLayout(btn_layout)
 
+    def _eligible(self, name):
+        if name == self._unavailable_arm:
+            return False
+        if self._status_ctrl is None:
+            return True
+        states = self._status_ctrl.get_all_statuses()
+        model = states.get(self._unavailable_arm, {}).get("types_of_robotic_arms")
+        target = states.get(name, {})
+        return (target.get("connection") == "AVAILABLE"
+                and (not model or target.get("types_of_robotic_arms") == model))
+
     def _load_data(self):
         """加载不可用设备当前的任务，并填充目标下拉"""
-        all_tasks = _load_all_task_arms()
+        try:
+            all_tasks = read_tasks()
+        except TASK_ERRORS as exc:
+            self.reassign_btn.setEnabled(False)
+            self.target_combo.addItem(f"任务读取失败: {exc}")
+            return
         self._all_tasks = all_tasks
 
         # 当前任务
@@ -162,12 +132,11 @@ class TaskReassignDialog(QDialog):
             self.task_table.setSpan(0, 0, 1, 4)
 
         # 目标机械臂列表（排除不可用的和自己）
-        target_arms = [a for a in all_tasks.keys()
-                       if a != self._unavailable_arm]
+        target_arms = [a for a in all_tasks if self._eligible(a)]
         self.target_combo.clear()
         if target_arms:
             self.target_combo.addItems(sorted(target_arms))
-            self.reassign_btn.setEnabled(True)
+            self.reassign_btn.setEnabled(bool(tasks))
         else:
             self.target_combo.addItem("(无可用机械臂)")
             self.reassign_btn.setEnabled(False)
@@ -194,13 +163,15 @@ class TaskReassignDialog(QDialog):
         if ret != QMessageBox.Yes:
             return
 
-        # 执行转移
-        all_tasks = copy.deepcopy(self._all_tasks)
-        if target not in all_tasks:
-            all_tasks[target] = []
-        all_tasks[target].extend(all_tasks.pop(self._unavailable_arm, []))
+        if not self._eligible(target):
+            QMessageBox.warning(self, "目标不可用", "请重新选择在线且型号匹配的机械臂。")
+            self._load_data()
+            return
 
-        _save_tasks(all_tasks)
+        # 同时清空源列表并追加目标列表，保留设备的注册信息。
+        updates = {self._unavailable_arm: [], target: self._all_tasks[target] + tasks}
+        if not save_changes(self, updates, self._all_tasks):
+            return
 
         QMessageBox.information(
             self, "转移成功",

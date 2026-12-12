@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""启动后通过 MQTT 直接发送初始化动作 command=0 (standby_and_release_claw)"""
+"""Send a standalone standby command over MQTT when explicitly requested."""
 import sys
 import yaml
 import os
@@ -31,14 +31,12 @@ def main():
 
     print(f"[init] 连接 MQTT {mqtt_ip}:{mqtt_port}，发送初始化指令 command=0...")
     client = MQTTClient(mqtt_ip, mqtt_port, state_topic, control_topic)
-    if hasattr(client, 'connect'):
-        client.connect()
-
-    # 直接调用 arm_group_control 发送指令 0
-    client.arm_group_control(0, 1)
-    print(f"[init] 已向 {robot_name} 发送初始化指令 command=0 (standby_and_release_claw)")
-
-    if hasattr(client, 'disconnect'):
+    try:
+        if not client.wait_until_connected():
+            raise ConnectionError("MQTT 连接超时，未发送初始化指令")
+        client.arm_group_control(0, 1)
+        print(f"[init] 已向 {robot_name} 发送初始化指令 command=0 (standby_and_release_claw)")
+    finally:
         client.disconnect()
 
 

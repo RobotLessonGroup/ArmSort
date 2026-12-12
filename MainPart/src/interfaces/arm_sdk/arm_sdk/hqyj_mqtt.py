@@ -4,9 +4,8 @@
 # @File    : main.py
 # @Description :用户的MQTT的类，用于连接、订阅与发布
 
-from time import sleep
+from threading import Event
 import json
-import queue
 import paho.mqtt.client as mqtt
 
 
@@ -23,35 +22,41 @@ class MQTTClient:
         :param sub_topic: sub的topic
         :param pub_topic: pub的topic
         """
-        self.client = mqtt.Client()  # 创建MQTT client实例
-        # self.q_mqtt_data = q_mqtt_data  # 接收MQTT数据的消息队列
-        self.client.on_connect = self.on_connect  # 绑定MQTT的on_connect回调函数
-        self.client.on_message = self.on_message  # 绑定MQTT的on_message回调函数
-        try:
-            self.client.connect(target_ip, default_port)  # 连接到MQTT服务器
-        except Exception as e:
-            # self.q_mqtt_data.put({"connect": f"fail{e}"})
-            print(f"MQTT connection failed: {e}")
-        self.pub_topic = pub_topic  # 发布MQTT消息的主题
-        self.client.subscribe(sub_topic, qos=0)  # 订阅MQTT消息
-        self.client.loop_start()  # 启动MQTT客户端的消息循环
-        self.message = ""  # 初始化消息变量
-
-    def on_connect(self, client, userdata, flags, rc):
-        """
-        连接功能
-        :param client: MQTT client实例
-        :param userdata:
-        :param flags:
-        :param rc: 连接结果码
-        :return: none
-        """
-        if rc == 0:
-            print("Connected to MQTT OK!")  # 连接成功，输出提示信息
-            # self.q_mqtt_data.put({"connect": "success"})
+        self.sub_topic = sub_topic
+        self.pub_topic = pub_topic
+        self.message = ""
+        self._connected = Event()
+        if hasattr(mqtt, "CallbackAPIVersion"):
+            self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         else:
-            print("Failed to connect, return code %d\n", rc)  # 连接失败，输出提示信息
-            # self.q_mqtt_data.put({"connect": f"fail: {rc}"})
+            self.client = mqtt.Client()
+        self.client.on_connect = self.on_connect
+        self.client.on_message = self.on_message
+        self.client.on_disconnect = self.on_disconnect
+        self.client.connect_async(target_ip, int(default_port))
+        self.client.loop_start()
+
+    @property
+    def mqtt_conn_status(self):
+        return "AVAILABLE" if self.client.is_connected() else "OFFLINE"
+
+    def on_connect(self, client, userdata, flags, rc, properties=None):
+        # 每次重连都需要重新订阅。
+        if rc == 0:
+            client.subscribe(self.sub_topic, qos=0)
+            self._connected.set()
+        else:
+            print(f"MQTT connection failed: {rc}")
+
+    def on_disconnect(self, client, userdata, *args):
+        self._connected.clear()
+
+    def wait_until_connected(self, timeout=5.0):
+        return self._connected.wait(timeout)
+
+    def disconnect(self):
+        self.client.disconnect()
+        self.client.loop_stop()
 
     def on_message(self, client, userdata, msg):
         """
@@ -72,7 +77,9 @@ class MQTTClient:
         :param data: 发送的数据
         :return: none
         """
-        self.client.publish(self.pub_topic, payload=data, qos=0)  # 发送MQTT消息到指定主题
+        result = self.client.publish(self.pub_topic, payload=data, qos=0)
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise ConnectionError(f"MQTT 发布失败: {mqtt.error_string(result.rc)}")
 
     def arm_servo_control(self, servo_id: list, angle: list, move_time: int):
         """

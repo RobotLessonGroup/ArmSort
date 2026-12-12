@@ -143,7 +143,8 @@ class _SingleThreadedExecutor:
             self._nodes.remove(n)
 
     def spin_once(self, timeout_sec=0):
-        pass
+        if timeout_sec and timeout_sec > 0:
+            time.sleep(timeout_sec)
 
     def shutdown(self):
         pass
@@ -186,8 +187,8 @@ class _Node:
 
 def install_ros_stub():
     """在无 ROS 2 环境下注入最小可用的桩模块，并为 Robot 接口注入模拟数据"""
-    if "rclpy" in sys.modules and not getattr(sys.modules["rclpy"], "_STUB_MARKER", False):
-        return  # 真实 rclpy 已存在，不安装桩
+    if "rclpy" in sys.modules:
+        return  # 不覆盖真实 ROS 或已加载的模拟模块
 
     # ---- rclpy ----
     rclpy = types.ModuleType("rclpy")
@@ -203,6 +204,10 @@ def install_ros_stub():
     rclpy.callback_groups.ReentrantCallbackGroup = _ReentrantCallbackGroup
     rclpy.node = types.ModuleType("rclpy.node")
     rclpy.node.Node = _Node
+    rclpy.qos = types.ModuleType("rclpy.qos")
+    rclpy.qos.QoSProfile = lambda **kw: types.SimpleNamespace(**kw)
+    rclpy.qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=2)
+    sys.modules["rclpy.qos"] = rclpy.qos
     # publisher / client 子模块（status_manager.py 模块级类型注解会引用）
     rclpy.publisher = types.ModuleType("rclpy.publisher")
     rclpy.publisher.Publisher = type("Publisher", (), {})

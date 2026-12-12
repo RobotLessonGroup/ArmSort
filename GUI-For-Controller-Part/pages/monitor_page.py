@@ -18,7 +18,7 @@ from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QColor
 
 from interfaces.Communication.status_controller import GlobalStatusController
-from interfaces.Communication.image_controller import get_latest_frame
+from interfaces.Communication.image_controller import get_latest_frame, release_image_controller
 from widgets.status_card import StatusCard
 from widgets.video_widget import VideoWidget
 from detectors.detector_factory import DetectorFactory
@@ -34,14 +34,17 @@ TABLE_STYLE = """
 class MonitorPage(QWidget):
     """实时监控：状态卡片 + 视频流 + 目标检测"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, status_ctrl=None):
         super().__init__(parent)
-        self.status_ctrl = None
+        self.status_ctrl = status_ctrl
+        self._owns_status = status_ctrl is None
+        self._last_frame = None
         self.detector = None
         self.current_arm: str = ""
         self._class_names: list = []
 
-        self._init_status_ctrl()
+        if self._owns_status:
+            self._init_status_ctrl()
         self._build_ui()
         self._switch_detector("mock")
         self._start_timers()
@@ -55,6 +58,7 @@ class MonitorPage(QWidget):
 
     def _switch_detector(self, detector_type: str, model_path: str = ""):
         try:
+            self._last_frame = None
             self.detector = DetectorFactory.create(
                 detector_type, model_path=model_path,
                 conf_threshold=0.35, min_area=1000,
@@ -182,8 +186,8 @@ class MonitorPage(QWidget):
     # 定时器
     # ══════════════════════════════════════════════════════════
     def _start_timers(self):
-        self.status_timer = QTimer(self); self.status_timer.setInterval(1000); self.status_timer.timeout.connect(self._refresh_status); self.status_timer.start()
-        self.video_timer = QTimer(self); self.video_timer.setInterval(100); self.video_timer.timeout.connect(self._refresh_video); self.video_timer.start()
+        self.status_timer = QTimer(self); self.status_timer.setInterval(1000); self.status_timer.timeout.connect(self._refresh_status)
+        self.video_timer = QTimer(self); self.video_timer.setInterval(100); self.video_timer.timeout.connect(self._refresh_video)
 
     # ══════════════════════════════════════════════════════════
     # 外部接口
@@ -196,7 +200,7 @@ class MonitorPage(QWidget):
         if current and current in arm_list:
             self.video_arm_combo.setCurrentText(current)
         self.video_arm_combo.blockSignals(False)
-        self.current_arm = self.video_arm_combo.currentText()
+        self._on_arm_changed(self.video_arm_combo.currentText())
 
     def set_detector(self, detector_type: str, model_path: str = ""):
         self._switch_detector(detector_type, model_path)
@@ -205,7 +209,9 @@ class MonitorPage(QWidget):
     # 数据刷新
     # ══════════════════════════════════════════════════════════
     def _on_arm_changed(self, name: str):
-        self.current_arm = name
+        if name != self.current_arm:
+            self._release_video()
+            self.current_arm = name
         self._refresh_status()
 
     def _refresh_status(self):
@@ -228,8 +234,26 @@ class MonitorPage(QWidget):
         self.current_status_card.update_status(arm_data)
         self.current_status_card.setVisible(True)
 
+    def _release_video(self):
+        release_image_controller(self.current_arm)
+        self._last_frame = None
+        self.result_table.setRowCount(0)
+        self.video_widget.set_placeholder("等待视频流...")
+
+    def hideEvent(self, event):
+        self.video_timer.stop()
+        self.status_timer.stop()
+        self._release_video()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.status_timer.start()
+        self.video_timer.start()
+        self._refresh_status()
+
     def _refresh_video(self):
-        if not self.current_arm or self.current_arm == "(暂无)":
+        if not self.isVisible() or not self.current_arm or self.current_arm == "(暂无)":
             return
         try:
             frame = get_latest_frame(self.current_arm)
@@ -239,6 +263,9 @@ class MonitorPage(QWidget):
             self.video_widget.set_placeholder(f"等待 {self.current_arm} 视频流...")
             return
 
+        if frame is self._last_frame:
+            return
+        self._last_frame = frame
         results = []
         cost_ms = 0.0
         if self.detector:
@@ -309,7 +336,8 @@ class MonitorPage(QWidget):
     def close(self):
         self.status_timer.stop()
         self.video_timer.stop()
-        if self.status_ctrl:
+        self._release_video()
+        if self._owns_status and self.status_ctrl:
             try:
                 self.status_ctrl.destroy()
             except Exception:

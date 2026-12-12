@@ -4,8 +4,7 @@ from rclpy.action import ActionServer
 from rclpy.executors import MultiThreadedExecutor  # 引入多线程执行器
 from rclpy.callback_groups import ReentrantCallbackGroup  # 引入并发回调组
 import time
-import sys
-import inspect  
+from threading import Lock
 
 from arm_interfaces.action import ArmCommand  
 from arm_sdk.hqyj_mqtt import MQTTClient
@@ -19,6 +18,7 @@ class ArmControlNode(Node):
 
         # 使用可重入回调组，允许 Action 服务端并发处理请求
         self.callback_group = ReentrantCallbackGroup()
+        self._motion_lock = Lock()
 
         # ===================================================
         # 1. 尝试从本地读取配置作为参数默认值
@@ -40,8 +40,8 @@ class ArmControlNode(Node):
             mqtt_info = config.get('mqtt', {})
             default_ip = mqtt_info.get('ip', '127.0.0.1')
             default_port = mqtt_info.get('port', 1883)
-            default_state_topic = mqtt_info.get('state_topic', f'state')
-            default_control_topic = mqtt_info.get('control_topic', f'control')
+            default_state_topic = mqtt_info.get('state_topic', 'state')
+            default_control_topic = mqtt_info.get('control_topic', 'control')
 
         except Exception as e:
             self.get_logger().warn(f'未能在本地读取到有效的配置文件 ({e})，将使用系统内置默认值。')
@@ -72,9 +72,7 @@ class ArmControlNode(Node):
         # ===================================================
         # 3. 物理机械臂客户端连接
         # ===================================================
-        self.mqtt_client = MQTTClient("127.0.0.1", 1883, "state", "control")
-        if hasattr(self.mqtt_client, 'connect'):
-            self.mqtt_client.connect()
+        self.mqtt_client = MQTTClient(mqtt_ip, mqtt_port, state_topic, control_topic)
 
         # 5. 动态声明 Action 服务端（绑定回调组）
         action_name = f'{self.robot_name}/execute_arm_motion'
@@ -103,9 +101,19 @@ class ArmControlNode(Node):
         self.get_logger().info(f'[{self.robot_name}] Action 服务端已上线，监听话题: {action_name}')
 
     def execute_callback(self, goal_handle):
-        """
-        异步自适应处理来自特定客户端的执行目标请求
-        """
+        """一台机械臂同时只允许执行一个动作。冲突请求直接失败，避免延迟执行。"""
+        if not self._motion_lock.acquire(blocking=False):
+            goal_handle.abort()
+            result = ArmCommand.Result()
+            result.success = False
+            result.error_code = 409
+            return result
+        try:
+            return self._run_command(goal_handle)
+        finally:
+            self._motion_lock.release()
+
+    def _run_command(self, goal_handle):
         command_id = goal_handle.request.command
         self.get_logger().info(f'[{self.robot_name}] 收到 Action 运动目标，指令代号: {command_id}')
         
@@ -123,29 +131,19 @@ class ArmControlNode(Node):
                 
                 self.get_logger().info(f'[{self.robot_name}] 正在执行物理动作方法: {action.__name__}')
                 
-                # 动态自适应调用
-                sig = inspect.signature(action)
-                if len(sig.parameters) == 0:
-                    action()  
-                else:
-                    action(self.mqtt_client)  
+                action(self.mqtt_client)
 
-                # 【优化点】用循环和 rate 替代 hard sleep，允许在中途检测取消请求
+                # 硬件协议未提供完成回执，保留原有的动作等待时间。
                 duration = 13.0
-                start_time = time.time()
-                rate = self.create_rate(10) # 10Hz 的频率检查状态
-                
-                while (time.time() - start_time) < duration:
-                    # 检查客户端是否取消了任务
+                start_time = time.monotonic()
+                while time.monotonic() - start_time < duration:
                     if goal_handle.is_cancel_requested:
                         goal_handle.canceled()
-                        self.get_logger().warn(f'[{self.robot_name}] 任务被客户端取消！')
                         result = ArmCommand.Result()
                         result.success = False
-                        result.error_code = 401  # 自定义取消错误码
+                        result.error_code = 401
                         return result
-                    
-                    rate.sleep() # 不会阻塞其他线程的非阻塞睡眠
+                    time.sleep(0.1)
 
                 # 状态码 200：动作执行圆满完成
                 feedback_msg.status = 200
@@ -177,13 +175,7 @@ class ArmControlNode(Node):
 
     def destroy_node(self):
         self.get_logger().info(f'[{self.robot_name}] 正在关闭控制服务端节点...')
-        if hasattr(self.mqtt_client, 'loop_stop'):
-            self.mqtt_client.loop_stop()
-        elif hasattr(self.mqtt_client, 'stop'):
-            self.mqtt_client.stop()
-            
-        if hasattr(self.mqtt_client, 'disconnect'):
-            self.mqtt_client.disconnect()
+        self.mqtt_client.disconnect()
         super().destroy_node()
 
 
@@ -200,8 +192,10 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

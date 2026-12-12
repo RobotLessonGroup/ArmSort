@@ -15,7 +15,8 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 import json
-import threading
+import time
+from .executor import GuiExecutor
 
 
 # ================================================================
@@ -38,12 +39,18 @@ class RegisteredArmsSubscriber(Node):
             qos
         )
         self.latest_arms: dict = {}
+        self.received_snapshot = False
+        self.pending = None
+        self.fallback = self.create_client(Trigger, '/get_registered_arms')
         self._external_callback = callback_on_update
         self.get_logger().info("GUI 设备列表订阅者已创建，订阅话题: /registered_arms_list (TRANSIENT_LOCAL)")
 
     def _callback(self, msg: String):
         try:
             data = json.loads(msg.data)
+            if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+                return
+            self.received_snapshot = True
             self.latest_arms = data
             if self._external_callback:
                 self._external_callback(data)
@@ -68,16 +75,39 @@ class ArmsListController:
 
         self.node = RegisteredArmsSubscriber(callback_on_update)
 
-        self._stop_event = threading.Event()
-        self._spin_thread = threading.Thread(target=self._spin_loop, daemon=True)
-        self._spin_thread.start()
+        self._runner = GuiExecutor.attach(self.node)
 
-    def _spin_loop(self):
-        executor = rclpy.executors.SingleThreadedExecutor()
-        executor.add_node(self.node)
-        while rclpy.ok() and not self._stop_event.is_set():
-            executor.spin_once(timeout_sec=0.05)
-        executor.remove_node(self.node)
+    def request_if_needed(self):
+        """优先使用保留的注册表，包括合法的空表。服务回退不阻塞 Qt。"""
+        node = self.node
+        if node.received_snapshot and node.count_publishers('/registered_arms_list'):
+            return
+        node.received_snapshot = False
+        if not node.fallback.service_is_ready():
+            return
+        if node.pending is not None and not node.pending.done():
+            if time.monotonic() < node.deadline:
+                return
+            node.pending.cancel()
+        node.deadline = time.monotonic() + 3.0
+        node.pending = node.fallback.call_async(Trigger.Request())
+
+        def update(future):
+            if node.received_snapshot or future.cancelled() or future is not node.pending:
+                return
+            try:
+                response = future.result()
+                if response.success:
+                    data = json.loads(response.message)
+                    if (isinstance(data, dict) and not node.received_snapshot
+                            and all(isinstance(v, dict) for v in data.values())):
+                        node.latest_arms = data
+                        if node._external_callback:
+                            node._external_callback(data)
+            except Exception as exc:
+                node.get_logger().warn(f"注册表服务回退失败: {exc}")
+
+        node.pending.add_done_callback(update)
 
     def get_cached_arms(self) -> dict:
         """
@@ -101,10 +131,7 @@ class ArmsListController:
         return info.get("status") == "online"
 
     def destroy(self):
-        self._stop_event.set()
-        if self._spin_thread.is_alive():
-            self._spin_thread.join(timeout=1.0)
-        self.node.destroy_node()
+        self._runner.detach(self.node)
 
 
 # ================================================================
@@ -143,7 +170,9 @@ def get_registered_arms(timeout_sec=2.0, node=None):
 
     req = Trigger.Request()
     future = client.call_async(req)
-    rclpy.spin_until_future_complete(temp_node, future)
+    rclpy.spin_until_future_complete(temp_node, future, timeout_sec=timeout_sec)
+    if not future.done():
+        future.cancel()
 
     arms_dict = {}
     try:

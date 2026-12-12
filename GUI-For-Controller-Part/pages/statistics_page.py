@@ -5,11 +5,11 @@ import os, json, glob
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QFrame,
-    QComboBox, QMessageBox, QSplitter
+    QComboBox, QSplitter
 )
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QFont, QColor
-from interfaces.YOLO.labels import MODEL_LABELS
+from PyQt5.QtGui import QFont
+from interfaces.YOLO.labels import get_label as _class_name
 
 STATS_DIR = os.path.expanduser("~/.smartarm")
 FILTER_ALL = "全部机械臂"
@@ -52,12 +52,6 @@ def _load_all_stats() -> dict:
         if stats:
             all_stats[arm_id] = stats
     return all_stats
-
-
-def _class_name(class_id: int) -> str:
-    if 0 <= class_id < len(MODEL_LABELS):
-        return MODEL_LABELS[class_id]
-    return f"class_{class_id}"
 
 
 class StatisticsPage(QWidget):
@@ -218,7 +212,6 @@ class StatisticsPage(QWidget):
 
     def _populate_table(self):
         rows = self._filtered_rows()
-        has_data = len(rows) > 0
         self.stats_table.setRowCount(len(rows))
         for i, (arm_id, cid, count) in enumerate(rows):
             self.stats_table.setItem(i, 0, QTableWidgetItem(arm_id))

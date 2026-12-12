@@ -1,4 +1,10 @@
+from contextlib import contextmanager
+from copy import deepcopy
+from functools import lru_cache
 import os
+import re
+import tempfile
+
 import yaml
 from typing import Dict, List, Any
 
@@ -18,7 +24,7 @@ def get_task_file_path(custom_path: str = None) -> str:
     3. 默认路径 ~/.smartarm/arm_tasks.yml
     """
     if custom_path:
-        return os.path.abspath(custom_path)
+        return os.path.abspath(os.path.expanduser(custom_path))
         
     # 尝试从 ~/.smartarm/config.yml 中读取自定义的任务文件路径
     config_path = os.path.join(DEFAULT_DIR, 'config.yml')
@@ -49,73 +55,176 @@ def get_task_file_path(custom_path: str = None) -> str:
     return DEFAULT_PATH
 
 
-def load_all_tasks(file_path: str = None) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    读取所有机械臂的任务配置。
-    
-    :param file_path: 自定义文件路径。若未提供，则使用默认路径 ~/.smartarm/arm_tasks.yml
-    :return: 返回以 arm_id 为键，任务列表为值的字典。若文件不存在或读取失败，返回空字典。
-    """
-    target_path = get_task_file_path(file_path)
-    if not os.path.exists(target_path):
-        return {}
-    
+def read_task_file(file_path=None):
+    """读原始配置。只有文件不存在或为空才返回空字典，写入方不能吞掉解析错误。"""
+    path = get_task_file_path(file_path)
     try:
-        with open(target_path, 'r', encoding='utf-8') as f:
-            data = yaml.safe_load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception as e:
-        print(f"[TaskFile Error] 读取全局任务文件失败 {target_path}: {e}")
+        with open(path, encoding='utf-8') as stream:
+            data = yaml.safe_load(stream)
+    except FileNotFoundError:
+        return {}
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f'{path} 顶层必须是机械臂名称到任务列表的映射')
+    return data
+
+
+def _task_list(value):
+    # 兼容旧版注册节点写出的 {tasks: [...]}。
+    if isinstance(value, dict):
+        value = value.get('tasks')
+    if isinstance(value, list) and all(isinstance(t, dict) for t in value):
+        return value
+    return None
+
+
+def is_arm_name(name):
+    return (isinstance(name, str) and name != 'arm_default'
+            and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', name) is not None)
+
+
+def task_lists(data):
+    """排除模板、元数据与无效条目，保留已注册但尚无任务的设备。"""
+    result = {}
+    for name, value in data.items():
+        tasks = _task_list(value)
+        if is_arm_name(name) and tasks is not None:
+            result[name] = tasks
+    return result
+
+
+def is_active(task):
+    value = task.get('active', True)
+    if isinstance(value, str):
+        return value.strip().lower() in ('true', 'yes', '是', '1', 'on')
+    return value is True or value == 1
+
+
+@contextmanager
+def _locked_file(file_path):
+    # ROS 2 在 Linux 上运行。锁独立文件，避免 os.replace 后锁定旧 inode。
+    import fcntl
+
+    path = os.path.realpath(get_task_file_path(file_path))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield path
+
+
+def _write_atomic(path, data):
+    # 同目录替换，避免并发读取到空文件或半份 YAML。
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(path),
+                                     delete=False) as stream:
+        try:
+            yaml.safe_dump(data, stream, default_flow_style=False, allow_unicode=True, sort_keys=False)
+            stream.close()
+            if os.path.exists(path):
+                os.chmod(stream.name, os.stat(path).st_mode & 0o777)
+            os.replace(stream.name, path)
+        finally:
+            if os.path.exists(stream.name):
+                os.unlink(stream.name)
+
+
+def update_task_lists(updates, file_path=None, *, expected=None):
+    """在同一个事务里更新指定的机械臂，拒绝覆盖编辑期间已被修改的任务。"""
+    with _locked_file(file_path) as path:
+        data = read_task_file(path)
+        current = task_lists(data)
+        for name, tasks in updates.items():
+            if not is_arm_name(name) or not isinstance(tasks, list) or _task_list(tasks) is None:
+                raise ValueError(f'无效的机械臂或任务列表: {name}')
+            if name in data and name not in current:
+                raise ValueError(f'{name} 原有任务格式错误，未覆盖')
+            if expected is not None and current.get(name) != expected.get(name):
+                raise ValueError(f'{name} 的任务已变化，请刷新后重试')
+            if isinstance(data.get(name), dict):
+                data[name] = dict(data[name], tasks=tasks)
+            else:
+                data[name] = tasks
+        _write_atomic(path, data)
+
+
+def register_arm(arm_id, file_path=None):
+    """幂等注册。仅使用显式模板，绝不复制其他设备的工作。"""
+    if not is_arm_name(arm_id):
+        raise ValueError('机械臂名称为空或与配置保留字段冲突')
+    with _locked_file(file_path) as path:
+        data = read_task_file(path)
+        if arm_id in data:
+            if _task_list(data[arm_id]) is None:
+                raise ValueError(f'{arm_id} 原有任务格式错误，未覆盖')
+            return
+        template = _task_list(data.get('arm_default', []))
+        if template is None:
+            raise ValueError('arm_default 任务模板格式错误')
+        data[arm_id] = deepcopy(template)
+        _write_atomic(path, data)
+
+
+def load_all_tasks(file_path: str = None) -> Dict[str, List[Dict[str, Any]]]:
+    """兼容原有调用：读失败时返回空字典。"""
+    try:
+        return read_task_file(file_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"[TaskFile Error] 读取全局任务文件失败: {exc}")
         return {}
 
 
 def save_all_tasks(tasks_data: Dict[str, List[Dict[str, Any]]], file_path: str = None) -> bool:
-    """
-    保存所有机械臂的任务配置。
-    
-    :param tasks_data: 完整的任务字典，例如: {'Arm_A': [task1, task2], 'Arm_B': [task3]}
-    :param file_path: 自定义保存路径。
-    :return: 保存成功返回 True，失败返回 False。
-    """
-    target_path = get_task_file_path(file_path)
+    """替换完整配置，写入失败时保留原文件。"""
+    if not isinstance(tasks_data, dict):
+        return False
     try:
-        # 自动创建目标目录
-        dir_name = os.path.dirname(target_path)
-        if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
-            
-        with open(target_path, 'w', encoding='utf-8') as f:
-            yaml.safe_dump(tasks_data, f, default_flow_style=False, allow_unicode=True)
+        with _locked_file(file_path) as path:
+            _write_atomic(path, tasks_data)
         return True
-    except Exception as e:
-        print(f"[TaskFile Error] 保存全局任务文件失败 {target_path}: {e}")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"[TaskFile Error] 保存全局任务文件失败: {exc}")
         return False
 
 
+def _signature(path):
+    """覆盖原地修改、删除和同名原子替换。"""
+    try:
+        info = os.stat(path)
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except FileNotFoundError:
+        return None
+
+
+@lru_cache(maxsize=4)
+def _configured_path(config_dir, default_path, signature):
+    return get_task_file_path()
+
+
+@lru_cache(maxsize=4)
+def _cached_lists(path, signature):
+    return task_lists(load_all_tasks(path))
+
+
 def get_arm_tasks(arm_id: str, file_path: str = None) -> List[Dict[str, Any]]:
-    """
-    读取指定机械臂需要执行的任务。
-    
-    :param arm_id: 目标机械臂 ID (如 'Arm_A')
-    :param file_path: 自定义文件路径。
-    :return: 返回该机械臂的任务列表。若无任务或读取失败，返回空列表。
-    """
-    all_tasks = load_all_tasks(file_path)
-    return all_tasks.get(arm_id, [])
+    """多个规划器共享同一版本的只读解析结果，调用者仅获得本机任务的副本。"""
+    try:
+        if file_path:
+            path = get_task_file_path(file_path)
+        else:
+            stamp = _signature(os.path.join(DEFAULT_DIR, 'config.yml'))
+            path = _configured_path(DEFAULT_DIR, DEFAULT_PATH, stamp)
+        return deepcopy(_cached_lists(path, _signature(path)).get(arm_id, []))
+    except OSError:
+        return []
 
 
 def save_arm_tasks(arm_id: str, tasks: List[Dict[str, Any]], file_path: str = None) -> bool:
-    """
-    保存或更新指定机械臂的任务列表（不会覆盖其他机械臂已有的任务）。
-    
-    :param arm_id: 目标机械臂 ID (如 'Arm_A')
-    :param tasks: 该机械臂需要执行的任务列表
-    :param file_path: 自定义保存路径。
-    :return: 保存成功返回 True，失败返回 False。
-    """
-    all_tasks = load_all_tasks(file_path)
-    all_tasks[arm_id] = tasks
-    return save_all_tasks(all_tasks, file_path)
+    try:
+        update_task_lists({arm_id: tasks}, file_path)
+        return True
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"[TaskFile Error] 更新机械臂任务失败: {exc}")
+        return False
 
 
 # =========================================================================

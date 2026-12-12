@@ -3,6 +3,7 @@ import os
 import json
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
 
 # =========================================================================
@@ -46,6 +47,10 @@ class StatisticsNode(Node):
             10
         )
 
+        self.registry_sub = self.create_subscription(
+            String, '/registered_arms_list', self.registry_callback,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
         # 6. 订阅设备离线通知话题（用于动态释放专属服务端资源）
         self.offline_sub = self.create_subscription(
             String,
@@ -56,6 +61,15 @@ class StatisticsNode(Node):
 
         # 7. 定时发布定时器（每 2.0 秒自动广播一次最新全局统计，保障新上线节点正常同步状态）
         self.timer = self.create_timer(2.0, self.publish_statistics_callback)
+
+    def registry_callback(self, msg):
+        """统计节点重启后，从保留快照恢复服务。"""
+        try:
+            for info in json.loads(msg.data).values():
+                if info.get("status") == "online" and info.get("name") not in self.active_arms:
+                    self.arm_discovered_callback(String(data=json.dumps(info)))
+        except (ValueError, AttributeError, TypeError) as exc:
+            self.get_logger().warn(f"解析设备列表失败: {exc}")
 
     def arm_discovered_callback(self, msg):
         """
@@ -235,7 +249,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

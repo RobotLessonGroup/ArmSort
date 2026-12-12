@@ -1,6 +1,7 @@
 # register_node.py (下位机)
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
 from std_srvs.srv import Trigger  # 导入 ROS 2 标准触发服务
 import json
@@ -44,6 +45,10 @@ class RegisterNode(Node):
         # 3. 创建注册大包发布者
         self.register_pub = self.create_publisher(String, '/arm_registration', 10)
         
+        self.registry_sub = self.create_subscription(
+            String, '/registered_arms_list', self.registry_callback,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
         # 4. 创建专属的心跳 Service 服务端
         # 服务话题自动映射为：/{robot_name}/ping
         self.ping_service = self.create_service(
@@ -58,6 +63,17 @@ class RegisterNode(Node):
         
         # 定时器 B：看门狗，每 1 秒在后台检测一次与上位机的连接状态
         self.watchdog_timer = self.create_timer(1.0, self.watchdog_callback)
+
+    def registry_callback(self, msg):
+        """Re-register after the registry restarts even if ping is still running."""
+        try:
+            arms = json.loads(msg.data)
+            if not any(info.get('name') == self.robot_name and info.get('status') == 'online'
+                       for info in arms.values()):
+                self.is_registered = False
+                self.publish_registration_heartbeat()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self.get_logger().warn(f"解析注册表失败: {exc}")
 
     def publish_registration_heartbeat(self):
         """
@@ -90,7 +106,7 @@ class RegisterNode(Node):
         阶段二（服务响应）：处理来自上位机针对本设备的 Service 呼叫
         由于服务呼叫成功即代表握手存活，我们不再需要手动 publish pong，直接给 Response 赋值返回即可。
         """
-        self.last_ping_time = time.time()
+        self.last_ping_time = time.monotonic()
         
         if not self.is_registered:
             self.is_registered = True
@@ -108,7 +124,7 @@ class RegisterNode(Node):
         if not self.is_registered:
             return
 
-        current_time = time.time()
+        current_time = time.monotonic()
         # 10.0 秒内如果没有收到来自上位机的服务呼叫，判定为超时断开
         if current_time - self.last_ping_time > 10.0:
             self.get_logger().error(
@@ -129,7 +145,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

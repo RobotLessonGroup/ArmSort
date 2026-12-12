@@ -99,7 +99,8 @@ class _SingleThreadedExecutor:
             self._nodes.remove(n)
 
     def spin_once(self, timeout_sec=0):
-        pass
+        if timeout_sec and timeout_sec > 0:
+            time.sleep(timeout_sec)
 
     def shutdown(self):
         pass
@@ -130,8 +131,8 @@ class _Node:
 
 def install_ros_stub():
     """在无 ROS 2 环境下注入最小可用的桩模块，并为 SDK 接口注入模拟数据"""
-    if "rclpy" in sys.modules and not getattr(sys.modules["rclpy"], "_STUB_MARKER", False):
-        return  # 真实 rclpy 已存在，不安装桩
+    if "rclpy" in sys.modules:
+        return  # 不覆盖真实 ROS 或已加载的模拟模块
 
     # ---- rclpy ----
     rclpy = types.ModuleType("rclpy")
@@ -157,6 +158,7 @@ def install_ros_stub():
         TRANSIENT_LOCAL = 1
         VOLATILE = 0
 
+    rclpy.qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=2, RELIABLE=1)
     rclpy.qos.QoSProfile = _QoSProfile
     rclpy.qos.DurabilityPolicy = _DurabilityPolicy
 
@@ -302,6 +304,9 @@ def _inject_sdk_simulation():
                     if self._callback:
                         self._callback(self._arms.copy())
 
+            def request_if_needed(self):
+                pass
+
             def get_cached_arms(self):
                 return self._arms.copy()
 
@@ -379,7 +384,7 @@ def _inject_sdk_simulation():
 
         def _make_status(online: bool):
             return {
-                "connection": "ONLINE" if online else "OFFLINE",
+                "connection": "AVAILABLE" if online else "OFFLINE",
                 "conn_flag": 1.0 if online else 0.0,
                 "arm_status": "🟢 在线运行" if online else "⚪ 已离线",
             }
@@ -413,6 +418,12 @@ def _inject_sdk_simulation():
                         _ONLINE_STATUS[name] = online
                         _SIM_STATUS[name] = _make_status(online)
                 return _SIM_STATUS.copy()
+
+            def prepare_controls(self, arms):
+                pass
+
+            def publish_control(self, name, code):
+                _log(f"模拟状态指令 {name}: {code}")
 
             def get_arm_status(self, arm_id: str):
                 return _SIM_STATUS.get(arm_id, _make_status(False))
@@ -468,9 +479,10 @@ def _inject_sdk_simulation():
             """模拟 GUI 注册控制器：在演示模式下输出心跳日志"""
 
             def __init__(self, window_id: str = "main_gui_window",
-                         on_guide_received=None):
+                         on_guide_received=None, on_arm_unavailable=None):
                 self.window_id = window_id
                 self.on_guide_received = on_guide_received
+                self.on_arm_unavailable = on_arm_unavailable
                 self._registered = False
                 self._heartbeat_count = 0
                 self._last_hb_time = time.time()

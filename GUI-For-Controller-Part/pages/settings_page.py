@@ -6,11 +6,12 @@
 - 页面刷新间隔设置
 """
 import os
+import yaml
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QGroupBox, QFileDialog, QComboBox, QLineEdit, QSpinBox,
 )
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import pyqtSignal
 
 # 配置文件路径
 CONFIG_PATH = os.path.expanduser("~/.smartarm/config.yml")        # ONNX 模型（MainPart 共用）
@@ -44,7 +45,7 @@ class SettingsPage(QWidget):
     def _init_gui_settings(self):
         """从 gui_config.yml 恢复 GUI 设置 UI 状态"""
         # 主题
-        theme = self._gui_config.get("theme", "dark")
+        theme = str(self._gui_config.get("theme", "dark"))
         idx = self.theme_combo.findText(theme)
         if idx >= 0:
             self.theme_combo.blockSignals(True)
@@ -52,7 +53,7 @@ class SettingsPage(QWidget):
             self.theme_combo.blockSignals(False)
         # 检测器类型
         det_type = self._gui_config.get("detector_type", "")
-        if det_type:
+        if isinstance(det_type, str) and det_type:
             idx = self.detector_combo.findText(det_type)
             if idx >= 0:
                 self.detector_combo.blockSignals(True)
@@ -64,12 +65,13 @@ class SettingsPage(QWidget):
     # ================================================================
     def _load_config(self):
         """读取 config.yml（仅 ONNX 模型路径）+ gui_config.yml（其余 GUI 设置）"""
-        import yaml
         # ONNX 模型路径 → config.yml
         if os.path.exists(CONFIG_PATH):
             try:
                 with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                     self._config_data = yaml.safe_load(f) or {}
+                if not isinstance(self._config_data, dict):
+                    self._config_data = {}
             except Exception as e:
                 self._config_data = {"_error": str(e)}
         else:
@@ -81,26 +83,27 @@ class SettingsPage(QWidget):
             try:
                 with open(GUI_CONFIG_PATH, "r", encoding="utf-8") as f:
                     self._gui_config = yaml.safe_load(f) or {}
+                if not isinstance(self._gui_config, dict):
+                    self._gui_config = {}
             except Exception:
                 pass
 
     def _save_config(self):
         """仅保存 ONNX 模型路径到 config.yml"""
-        import yaml
         os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             yaml.safe_dump(self._config_data, f, allow_unicode=True, default_flow_style=False)
 
     def _save_gui_config(self):
         """保存 GUI 设置到 gui_config.yml"""
-        import yaml
         os.makedirs(os.path.dirname(GUI_CONFIG_PATH), exist_ok=True)
         with open(GUI_CONFIG_PATH, "w", encoding="utf-8") as f:
             yaml.safe_dump(self._gui_config, f, allow_unicode=True, default_flow_style=False)
 
     @property
     def _config_model_path(self) -> str:
-        return self._config_data.get("model_path", "")
+        value = self._config_data.get("model_path")
+        return value if isinstance(value, str) else ""
 
     def _resolve_model_path(self):
         raw = self._config_model_path
@@ -201,7 +204,10 @@ class SettingsPage(QWidget):
         self.refresh_spin.setSingleStep(1)
         self.refresh_spin.setSuffix(" 秒")
         default_interval = self._gui_config.get("refresh_interval", 5)
-        self.refresh_spin.setValue(int(default_interval))
+        try:
+            self.refresh_spin.setValue(max(1, min(60, int(default_interval))))
+        except (TypeError, ValueError, OverflowError):
+            self.refresh_spin.setValue(5)
         self.refresh_spin.valueChanged.connect(self._on_refresh_interval_changed)
         refresh_layout.addWidget(self.refresh_spin)
         refresh_layout.addStretch()
@@ -226,7 +232,7 @@ class SettingsPage(QWidget):
         snap_layout.addWidget(QLabel("保存到:"))
         self.snap_path_edit = QLineEdit()
         self.snap_path_edit.setPlaceholderText("如 ~/Pictures/snapshots")
-        self.snap_path_edit.setText(self._config_data.get("snapshot_path", "~/Pictures/snapshots"))
+        self.snap_path_edit.setText(str(self._config_data.get("snapshot_path", "~/Pictures/snapshots")))
         snap_layout.addWidget(self.snap_path_edit, 1)
         snap_browse = QPushButton("浏览...")
         snap_browse.clicked.connect(self._browse_snap_path)
@@ -271,6 +277,9 @@ class SettingsPage(QWidget):
             self.model_status.setStyleSheet("color: #f38ba8;")
             return
         # 写入 config
+        if not os.path.isabs(os.path.expanduser(new_path)):
+            # 后端与 GUI 工作目录不同，写入可由两边解析的路径。
+            new_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", new_path))
         self._config_data["model_path"] = new_path
         try:
             self._save_config()

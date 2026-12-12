@@ -62,13 +62,14 @@ def try_load_labels_from_model_dir(model_path: str) -> bool:
     """
     global _active_labels, _active_source
 
+    reset_to_default()
     if not model_path or not os.path.exists(model_path):
         return False
 
     model_dir = os.path.dirname(os.path.abspath(model_path))
 
     # 1) 尝试 labels.txt
-    for candidate in ["labels.txt", "classes.txt", "labels.txt"]:
+    for candidate in ["labels.txt", "classes.txt"]:
         candidate_path = os.path.join(model_dir, candidate)
         if os.path.exists(candidate_path):
             try:
@@ -99,8 +100,10 @@ def try_load_labels_from_model_dir(model_path: str) -> bool:
                         return True
                     elif isinstance(names, dict) and names:
                         # {0: 'cat', 1: 'dog'} 格式
-                        max_key = max(int(k) for k in names.keys())
-                        _active_labels = [str(names.get(i, f"class_{i}")) for i in range(max_key + 1)]
+                        indexed = {int(k): str(v) for k, v in names.items()}
+                        if set(indexed) != set(range(len(indexed))):
+                            continue
+                        _active_labels = [indexed[i] for i in range(len(indexed))]
                         _active_source = f"ONNX模型目录: {candidate_path}"
                         print(f"[labels] 从 {candidate} 加载了 {len(_active_labels)} 个标签")
                         return True

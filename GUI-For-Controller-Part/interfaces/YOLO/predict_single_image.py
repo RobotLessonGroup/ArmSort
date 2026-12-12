@@ -1,18 +1,24 @@
+from functools import lru_cache
+from pathlib import Path
+
 import cv2
 import numpy as np
 
-# 定义全局变量，用于缓存加载后的模型，避免每次调用函数时都重复读取模型文件导致变慢
-_MODEL_NET = None
+
+DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[2] / "model/best.onnx"
 
 
-def load_model(model_path="runs/detect/train/weights/best.onnx"):
-    """
-    加载模型函数（单例模式，避免重复加载）
-    """
-    global _MODEL_NET
-    if _MODEL_NET is None:
-        _MODEL_NET = cv2.dnn.readNetFromONNX(model_path)
-    return _MODEL_NET
+@lru_cache(maxsize=1)
+def _read_model(path, modified_ns, size):
+    return cv2.dnn.readNetFromONNX(path)
+
+
+def load_model(model_path=DEFAULT_MODEL_PATH):
+    """按文件路径和版本缓存，切换或替换模型时重新加载。"""
+    path = Path(model_path).expanduser().resolve()
+    stat = path.stat()
+    return _read_model(str(path), stat.st_mtime_ns, stat.st_size)
+
 
 def predict_single_image1(img, model, min_area=20000, conf_threshold=0.75):
     """

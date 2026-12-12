@@ -1,8 +1,9 @@
-import os
+from launch.conditions import IfCondition
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
 
 def generate_launch_description():
     use_keyboard_arg = DeclareLaunchArgument(
@@ -49,6 +50,7 @@ def generate_launch_description():
     video_node = Node(
         package='arm_planning',
         executable='planning_video_node',
+        condition=IfCondition(LaunchConfiguration('show_video')),
         name='planning_video_node',
         output='screen'
     )
@@ -70,6 +72,8 @@ def generate_launch_description():
 
     return LaunchDescription([
         use_keyboard_arg,
+        DeclareLaunchArgument('show_video', default_value='false',
+                              description='启动额外的 OpenCV 调试预览窗口'),
         register_node,
         monitor_node,
         ping_node,
