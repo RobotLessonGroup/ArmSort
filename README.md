@@ -1,122 +1,59 @@
-# 基于 ROS 2 的智能仓储机器人调度平台
+# ArmSort · ROS 2 多机械臂仓储分拣系统
 
-> 基于 ROS 2 的智能仓储机器人调度平台  
-> Smart Warehouse Robot Dispatch Platform Based on ROS 2
+ArmSort 让一台上位机协调多台机械臂完成仓储分拣。操作员在控制端指定物品类别和目标仓位，规划节点用 YOLO 识别相机画面中的物品，通过 ROS 2 Action 下发抓取和放置任务，再根据放置后的画面核验结果并更新分类计数。
 
-## 项目简介
+[离线试用](#离线试用) · [实机部署](#实机部署) · [系统架构](#系统架构) · [测试](#测试)
 
-SmartArm 是一个基于 **ROS 2** 的机器人调度平台，以智能仓储分拣场景为背景，实现了视觉识别、任务调度、机械臂控制、状态监控及异常处理等功能。
+![ArmSort 多机控制端的模拟总览，Arm_A 和 Arm_B 在线，Arm_C 离线并可重新分配任务](docs/images/armsort-overview.png)
 
-项目采用**分布式架构**：
+*模拟环境中的总览页。右侧列出离线设备，可在这里检查和重新分配任务。*
 
-- **上位机（PC）**
-  - 图像识别（YOLO）
-  - 任务配置
-  - 调度中心
-  - GUI监控
-  - 系统管理
+## 离线试用
 
-- **下位机（机械臂）**
-  - 机械臂运动控制
-  - 状态反馈
-  - Robot Console
-  - 执行动作
+准备一台有图形桌面的 Linux 电脑和 Python 3.10 或更高版本。模拟模式无需 ROS 2、摄像头或机械臂。
 
-两者通过 **ROS 2 DDS** 进行通信，实现感知、决策、执行三层解耦。
+```bash
+git clone https://github.com/Mryan2005/Group-Project-Public.git ArmSort
+cd ArmSort
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install PyQt5 PyYAML numpy opencv-python-headless paho-mqtt pytest
+python GUI-For-Controller-Part/run_gui_sim.py
+```
 
-## 项目特点
+1. 在「总览」查看三台模拟机械臂，切到「实时监控」查看模拟视频。
+2. 在「任务调度」选择一台在线设备，新增一项任务，选择物品类别和目标仓位后保存。
+3. 切换任务的活跃状态，刷新页面确认修改已保存。模拟任务单独写入 `~/.smartarm/sim/arm_tasks.yml`。
 
-- ROS 2 分布式通信架构
-- YOLO 目标检测
-- OpenCV 图像处理
-- 多机械臂任务调度
-- GUI 可视化管理
-- Robot Console 设备控制
-- 自动发现机器人
-- 动态配置机械臂能力
-- 故障自动重调度
-- 人工干预调度
-- 可扩展机器人数量
-- 任务持久化管理
+关闭控制端后，可运行 `python GUI-For-Robot-Arm-Part/run_gui_sim.py` 体验单台设备的界面。两端各自生成模拟数据，验证跨节点通信请使用 [ROS 2 联调测试](#测试)。
 
 ## 系统架构
 
-```
-                         ┌──────────────────────────────────────┐
-                         │              上位机（PC）            │
-                         ├──────────────────────────────────────┤
-                         │                                      │
-                         │  ┌──────────────────────────────┐    │
-                         │  │ GUI 主控界面                 │    │
-                         │  │ • 视频监控                   │    │
-                         │  │ • 任务管理                   │    │
-                         │  │ • 机器人管理                 │    │
-                         │  │ • 能力配置                   │    │
-                         │  │ • 故障处理                   │    │
-                         │  │ • 日志监控                   │    │
-                         │  └──────────────┬───────────────┘    │
-                         │                 │                    │
-                         │                 ▼                    │
-                         │  ┌──────────────────────────────┐    │
-                         │  │ 视觉识别节点                 │    │
-                         │  │ YOLO + OpenCV               │    │
-                         │  └──────────────┬───────────────┘    │
-                         │                 │                    │
-                         │                 ▼                    │
-                         │  ┌──────────────────────────────┐    │
-                         │  │ 任务调度节点（Scheduler）     │    │
-                         │  └──────────────┬───────────────┘    │
-                         │                 │                    │
-                         │                 ▼                    │
-                         │  ┌──────────────────────────────┐    │
-                         │  │ 多机械臂管理节点             │    │
-                         │  │ Robot Manager               │    │
-                         │  └──────────────┬───────────────┘    │
-                         └─────────────────┼────────────────────┘
-                                           │
-═══════════════════════════════════════════════════════════════════════
-                           ROS 2 DDS Network
-═══════════════════════════════════════════════════════════════════════
-               │                               │
-               │                               │
-     ┌─────────▼─────────┐          ┌─────────▼─────────┐
-     │   下位机（Arm1）   │          │   下位机（Arm2）   │
-     ├───────────────────┤          ├───────────────────┤
-     │ Camera            │          │ Camera            │
-     │                   │          │                   │
-     │ 图像采集节点      │          │ 图像采集节点      │
-     │        │          │          │        │          │
-     │        ▼          │          │        ▼          │
-     │ 机械臂控制节点     │          │ 机械臂控制节点     │
-     │        │          │          │        │          │
-     │        ▼          │          │        ▼          │
-     │ 机械臂            │          │ 机械臂            │
-     │                   │          │                   │
-     │ Robot Console GUI │          │ Robot Console GUI │
-     └───────────────────┘          └───────────────────┘
+```mermaid
+flowchart LR
+    UI["多机控制端"] <-->|"任务配置"| Tasks[("任务 YAML")]
+    Tasks --> Plan["ROS 2 规划与调度"]
+    Plan -->|"注册表、状态、统计"| UI
+    Driver["各机械臂的驱动节点"] -->|"图像、状态、注册信息"| Plan
+    Plan -->|"ROS 2 Action"| Driver
+    Local["机械臂端界面"] <-->|"本机状态与控制"| Driver
+    Driver <-->|"MQTT"| Arm["机械臂控制器"]
 ```
 
-## 技术栈
+| 模块 | 运行位置 | 主要职责 |
+| --- | --- | --- |
+| [多机控制端](GUI-For-Controller-Part/README.md) | 上位机 | 管理设备、查看视频、编辑任务、处理离线告警和查看分类统计 |
+| [机械臂端](GUI-For-Robot-Arm-Part/README.md) | 每台设备的下位机 | 注册本机、检查状态、查看视频和监控任务 |
+| [ROS 2 工作区](MainPart/README.md) | 上位机和下位机 | 提供规划、驱动、消息接口、启动文件和 MQTT 通信 |
+| [测试](tests/) | 开发机 | 检查任务读写、界面、动作冲突、设备重连和图像传输 |
 
-- 开发语言：C++17、Python 3
+- **设备发现**。注册中心保留最新设备列表，后启动的节点可以直接获取快照。心跳监控区分设备忙碌和连接中断。
+- **任务分配**。控制端允许每台设备最多启用四项任务。离线时，总览页会尝试把活跃任务转给有空位的可用设备。已知源设备型号时，只选择相同型号。
+- **视频处理**。各机械臂的规划器共享推理模型。实时订阅只保留最新帧，发布端在没有订阅者时跳过编码。
 
-- 机器人框架：ROS 2（Humble 和 Foxy）
+## 实机部署
 
-- 视觉算法：YOLO、OpenCV、PyTorch
-
-- GUI：PyQt5
-
-- 通信：ROS 2 Topic、ROS 2 Service、ROS 2 Action
-
-- 配置管理：YAML
-
-- 构建工具：CMake、colcon
-
-- 版本管理：Git、GitHub
-
-## 在 ROS 2 Humble 下运行
-
-从仓库根目录执行下列命令。三个子项目的源码都在本仓库内。Linux 主机需要 ROS 2 Humble、colcon 和 rosdep，两个 GUI 还需要 PyQt5。
+以下步骤以 **Ubuntu 22.04 和 ROS 2 Humble** 为例。使用系统 Python 的新终端，在上、下位机各自的仓库根目录执行。确保已安装 ROS 2、colcon、rosdep 和 PyQt5。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -125,44 +62,61 @@ bash MainPart/build.sh
 source MainPart/runit.sh
 ```
 
-构建脚本默认增量构建，原来的四个构建入口也会调用它。修改 ROS 包中的源码后，请重新构建并加载环境。各终端需要使用相同的 `ROS_DOMAIN_ID`。脚本默认使用域 30，保留调用者指定的域和 `ROS_LOCALHOST_ONLY`。
+后续每个终端都要加载 ROS 2 环境和 `MainPart/runit.sh`。默认通信域为 30。多机部署时，所有节点需使用相同的 `ROS_DOMAIN_ID`，并允许跨主机 DDS 通信。脚本保留终端已设置的域和 `ROS_LOCALHOST_ONLY`。
 
-### 先做离线验证
+> [!WARNING]
+> 规划器发现设备后可能自动发送初始化动作。启动前请确认机械臂的运动范围内无人、无障碍物，硬件急停可用。软件停止会清空等待中的任务，已下发的预置动作仍可能继续执行。
 
-无 ROS 的回归测试使用模拟节点和临时配置。可在独立 Python 环境中运行以下命令。
+### 上位机
+
+规划器默认读取 `~/.smartarm/best.onnx`。首次部署可以复制仓库中的模型，以下命令保留已有文件。
 
 ```bash
-python3 -m pip install pytest PyQt5 PyYAML numpy opencv-python-headless paho-mqtt
-python3 -m pytest -q tests
+mkdir -p ~/.smartarm
+cp -n GUI-For-Controller-Part/model/best.onnx ~/.smartarm/best.onnx
+bash MainPart/run_planning_arm_bringup.sh
 ```
 
-在已加载 ROS 2 和构建产物的终端运行 `python3 tests/ros_smoke.py` 可验证真实 DDS、注册中心重启、心跳、统计服务、视频订阅和离线清理。该脚本使用本机域 108 和临时配置，禁用动作工作线程。请为测试保留独立的 ROS 域。控制端的 `run_gui_sim.py` 使用 `~/.smartarm/sim/arm_tasks.yml`，可独立试用任务编辑。
+在另一个已加载环境的终端中运行 `python3 GUI-For-Controller-Part/run_gui.py`。如需独立的 OpenCV 预览窗口，可在启动规划端时附加 `show_video:=true`。
 
-### 部署与资源设置
+### 下位机
 
-- 上位机使用 `~/.smartarm/config.yml` 中的 `model_path` 指定 ONNX 模型，默认读取 `~/.smartarm/best.onnx`。仓库提供了 `GUI-For-Controller-Part/model/best.onnx`。相对路径以配置文件所在目录为准。
-- 上位机在各自加载环境的终端运行 `bash MainPart/run_planning_arm_bringup.sh` 和 `python3 GUI-For-Controller-Part/run_gui.py`。独立的 OpenCV 调试窗口默认关闭，可传 `show_video:=true`。
-- 下位机先用 `python3 GUI-For-Robot-Arm-Part/run_gui.py` 生成本机的 `~/.smartarm/arm_info.yml`。确认设备和工作区安全后再运行驱动。规划器发现设备后会通过 ROS Action 发送初始化动作，驱动不再另设延时 MQTT 初始化。旧版重复广播节点仍可单独运行。
-- 默认根据 MQTT 连接判断在线状态。`manual_status:=true` 仅供调试。视频默认上限为 30 FPS，JPEG 质量为 80，发布端默认保留可靠传输。项目内实时视频订阅只保留最新帧，兼容两种可靠性设置。降低帧率和 JPEG 质量可减少负载，需在现场复核识别率和延迟。
+1. 运行 `python3 GUI-For-Robot-Arm-Part/run_gui.py` 完成本机注册。每台机械臂使用唯一名称，例如 `Arm_A`。
+2. 检查 `~/.smartarm/arm_info.yml` 中的 MQTT 地址、端口、话题和相机设备号，确认硬件控制器已就绪。
+3. 在另一个已加载环境的终端中运行 `bash MainPart/run_driver_arm_bringup.sh`。回到上位机，核对设备状态、相机视野和仓位映射，再启用分拣任务。
 
-带宽受限且所有视频订阅者都支持尽力传输时，可使用以下参数。状态、控制和动作通道不受此选项影响。
+### 配置与性能
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `model_path` | `~/.smartarm/best.onnx` | 上位机识别模型 |
+| `task_file_path` | `~/.smartarm/arm_tasks.yml` | 控制端和规划器共用的任务文件 |
+| `video_fps` | `30` | 视频发布帧率上限，范围 1 到 30 |
+| `jpeg_quality` | `80` | JPEG 质量，范围 1 到 100 |
+| `video_reliable` | `true` | 视频发布默认使用可靠传输 |
+| `manual_status` | `false` | 默认结合 MQTT 连接判断设备状态，手动模式仅供调试 |
+
+前两项写入上位机的 `~/.smartarm/config.yml`，相对路径以该目录为基准。其余为下位机启动参数。带宽受限且视频订阅者都支持尽力传输时，可用以下命令启动驱动，然后在现场复核识别率和延迟。
 
 ```bash
 bash MainPart/run_driver_arm_bringup.sh video_fps:=15 jpeg_quality:=75 video_reliable:=false
 ```
 
-控制端和规划器共用 `~/.smartarm/arm_tasks.yml`，可以在 `config.yml` 中设置 `task_file_path`。文件按机械臂名称保存任务列表，兼容旧版 `tasks` 包装。每台设备最多启用四项任务。编辑和转移采用加锁与原子替换，发现其他进程已更改同一设备的任务时会提示刷新。
+## 测试
+
+| 验证内容 | 执行命令 | 环境 |
+| --- | --- | --- |
+| 任务文件、界面、调度及模拟硬件 | `python -m pytest -q tests` | 离线试用的 Python 环境 |
+| 注册恢复、心跳、统计服务、按需视频和离线清理 | `python3 tests/ros_smoke.py` | 已构建并加载 ROS 2 工作区的终端 |
+
+联调脚本使用本机 ROS 域 108、临时配置和模拟图像，禁用动作工作线程。运行前请确认域 108 没有其他项目节点。测试不覆盖真实相机、机械臂动作精度或整机功耗。
 
 ## 常见问题
 
-**软件停止能否立即中断机械臂动作？**
+**设备恢复上线后，任务会自动转回吗？**
 
-规划器收到停止指令后清空待执行任务。硬件可能继续执行已下发的预置动作，软件状态无法证明设备已停稳。出现危险时应使用设备的硬件急停。
+已转移的任务留在接收设备上，需要时可在控制端重新分配。停用的任务不参与自动转移。若多人同时修改同一设备的任务，保存时会提示刷新，避免覆盖他人的改动。
 
-**设备恢复后任务会自动转回吗？**
+**如何判断流水线空闲？**
 
-成功转移的任务会从原设备移到接收设备，恢复后仍留在接收设备。需要移回时可在控制端重新分配。自动分配只转移已启用且有可用容量的任务，原设备的停用任务保留。
-
-**传送带是如何运行的？**
-
-传送带的运行由上位机调度中心控制。其工作流程为：在所有机械臂完成任务后，调度中心发出启动信号驱动马达，传送带按预设的固定位移步进。通过该定量输送机制，机械臂 A 完成作业后的物料，将被准确传送到机械臂 B 的工作范围内。
+控制端检查处于 `AVAILABLE` 和 `BUSY` 的设备。所有参与设备都可用，且三秒后设备集合与状态仍一致时，界面才显示空闲。传送带电机的控制与联锁需要在现场单独验证。

@@ -41,7 +41,7 @@ class MainWindow(QMainWindow):
     def __init__(self, gui_reg_ctrl=None):
         super().__init__()
         self.gui_reg_ctrl = gui_reg_ctrl
-        self.setWindowTitle("机械臂多机控制端 - GUI-For-Controller-Part")
+        self.setWindowTitle("ArmSort · 多机控制端")
         self.resize(1280, 800)
         self.setMinimumSize(1100, 720)
         self._build_ui()
@@ -98,7 +98,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(16)
 
         # 标题
-        title = QLabel("机械臂多机控制端")
+        title = QLabel("ArmSort · 多机控制端")
         title.setObjectName("TitleLabel")
         layout.addWidget(title)
         layout.addStretch()

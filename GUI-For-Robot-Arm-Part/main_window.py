@@ -137,7 +137,7 @@ class MainWindow(QMainWindow):
         # 只有有配置或模拟模式才启动 ROS
         if self._has_local_config() or self._is_sim_mode():
             self._init_ros()
-        self.setWindowTitle(f"机械臂控制端 - {self._local_arm_id}")
+        self.setWindowTitle(f"ArmSort · 机械臂端 - {self._local_arm_id}")
         self._build_ui()
         self._wire_signals()
         self._load_style()
@@ -325,7 +325,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(20, 0, 20, 0)
         layout.setSpacing(16)
 
-        title = QLabel("机械臂控制端")
+        title = QLabel("ArmSort · 机械臂端")
         title.setObjectName("TitleLabel")
         layout.addWidget(title)
 
@@ -550,7 +550,7 @@ class MainWindow(QMainWindow):
 
         # 更新顶栏机械臂名称
         self.arm_name_label.setText(self._local_arm_id)
-        self.setWindowTitle(f"机械臂控制端 - {self._local_arm_id}")
+        self.setWindowTitle(f"ArmSort · 机械臂端 - {self._local_arm_id}")
 
         # 分发到各页
         arm_list = self._get_arm_list()

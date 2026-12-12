@@ -3,8 +3,8 @@
 <package format="3">
   <name>controller_interfaces</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
-  <maintainer email="maintainer@example.invalid">Project Contributor</maintainer>
+  <description>ArmSort task storage, object detection and per-arm coordination.</description>
+  <maintainer email="40586009+Mryan2005@users.noreply.github.com">Mryan2005</maintainer>
   <license>TODO: License declaration</license>
 
   <exec_depend>arm_interfaces</exec_depend>

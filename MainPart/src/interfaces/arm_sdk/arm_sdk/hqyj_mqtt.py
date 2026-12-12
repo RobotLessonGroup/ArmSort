@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2023/5/10 10:49
-# @Author  : Project Contributor
-# @File    : main.py
-# @Description :用户的MQTT的类，用于连接、订阅与发布
+"""MQTT transport for ArmSort device control."""
 
 from threading import Event
 import json

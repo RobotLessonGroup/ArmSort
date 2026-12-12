@@ -3,8 +3,8 @@
 <package format="3">
   <name>arm_bringup</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
-  <maintainer email="maintainer@example.invalid">Project Contributor</maintainer>
+  <description>ROS 2 launch files for the ArmSort controller and robot arms.</description>
+  <maintainer email="40586009+Mryan2005@users.noreply.github.com">Mryan2005</maintainer>
   <license>TODO: License declaration</license>
 
   <exec_depend>launch</exec_depend>

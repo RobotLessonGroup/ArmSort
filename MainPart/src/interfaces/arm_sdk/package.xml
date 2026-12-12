@@ -3,8 +3,8 @@
 <package format="3">
   <name>arm_sdk</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
-  <maintainer email="maintainer@example.invalid">Project Contributor</maintainer>
+  <description>ArmSort MQTT client, device configuration and arm motion routines.</description>
+  <maintainer email="40586009+Mryan2005@users.noreply.github.com">Mryan2005</maintainer>
   <license>TODO: License declaration</license>
 
   <exec_depend>python3-paho-mqtt</exec_depend>

@@ -13,9 +13,9 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='Project Contributor',
-    maintainer_email='maintainer@example.invalid',
-    description='TODO: Package description',
+    maintainer='Mryan2005',
+    maintainer_email='40586009+Mryan2005@users.noreply.github.com',
+    description='ArmSort MQTT client, device configuration and arm motion routines.',
     license='TODO: License declaration',
     extras_require={
         'test': [
