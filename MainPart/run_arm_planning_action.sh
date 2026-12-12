@@ -1,7 +1,4 @@
-#!/bin/bash
-export ROS_LOCALHOST_ONLY=0
-export ROS_DOMAIN_ID=30
-
-source install/setup.bash
-
-ros2 run arm_planning planning_control_node
+#!/usr/bin/env bash
+set -e
+source "$(dirname -- "${BASH_SOURCE[0]}")/runit.sh"
+exec ros2 run arm_planning planning_control_node "$@"

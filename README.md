@@ -114,14 +114,55 @@ SmartArm 是一个基于 **ROS 2** 的机器人调度平台，以智能仓储分
 
 - 版本管理：Git、GitHub
 
+## 在 ROS 2 Humble 下运行
 
-## Q&A（常见问题）
+从仓库根目录执行下列命令。三个子项目的源码都在本仓库内。Linux 主机需要 ROS 2 Humble、colcon 和 rosdep，两个 GUI 还需要 PyQt5。
 
-Q：在 GUI 界面紧急停止机械臂，为什么机械臂没有立即停止？  
-A：因为目前使用的机械臂的动作指令是机械臂预置好的，只有在完成拾取-放置-回到初始状态后，在下一次循环中才会停止。GUI 界面只是修改了机械臂的状态标志。  
+```bash
+source /opt/ros/humble/setup.bash
+rosdep install --from-paths MainPart/src --ignore-src -r -y
+bash MainPart/build.sh
+source MainPart/runit.sh
+```
 
-Q：当机械臂 A 出现故障时，机械臂 B 接管任务，即临时的任务会被写入上位机的`.smartarm/arm_task.yml`文件中。当机械臂 A 恢复后，`arm_task.yml`文件中临时的任务没有被清除，机械臂 B 会抢占机械臂 A 的任务吗？  
-A：其实不是这样的。因为当物品送到机械臂 A 这里时，A 会先挑出自己负责的那部分。等传送带再把剩下的物品送到机械臂 B 的范围内时，它们俩有交集的那部分物品，早已被 A 拾取，所以，不构成抢占。  
+构建脚本默认增量构建，原来的四个构建入口也会调用它。修改 ROS 包中的源码后，请重新构建并加载环境。各终端需要使用相同的 `ROS_DOMAIN_ID`。脚本默认使用域 30，保留调用者指定的域和 `ROS_LOCALHOST_ONLY`。
 
-Q：传送带是是如何运行的？  
-A：传送带的运行由上位机调度中心控制。其工作流程为：在所有机械臂完成任务后，调度中心发出启动信号驱动马达，传送带按预设的固定位移步进。通过该定量输送机制，机械臂 A 完成作业后的物料，将被准确传送到机械臂 B 的工作范围内。
+### 先做离线验证
+
+无 ROS 的回归测试使用模拟节点和临时配置。可在独立 Python 环境中运行以下命令。
+
+```bash
+python3 -m pip install pytest PyQt5 PyYAML numpy opencv-python-headless paho-mqtt
+python3 -m pytest -q tests
+```
+
+在已加载 ROS 2 和构建产物的终端运行 `python3 tests/ros_smoke.py` 可验证真实 DDS、注册中心重启、心跳、统计服务、视频订阅和离线清理。该脚本使用本机域 108 和临时配置，禁用动作工作线程。请为测试保留独立的 ROS 域。控制端的 `run_gui_sim.py` 使用 `~/.smartarm/sim/arm_tasks.yml`，可独立试用任务编辑。
+
+### 部署与资源设置
+
+- 上位机使用 `~/.smartarm/config.yml` 中的 `model_path` 指定 ONNX 模型，默认读取 `~/.smartarm/best.onnx`。仓库提供了 `GUI-For-Controller-Part/model/best.onnx`。相对路径以配置文件所在目录为准。
+- 上位机在各自加载环境的终端运行 `bash MainPart/run_planning_arm_bringup.sh` 和 `python3 GUI-For-Controller-Part/run_gui.py`。独立的 OpenCV 调试窗口默认关闭，可传 `show_video:=true`。
+- 下位机先用 `python3 GUI-For-Robot-Arm-Part/run_gui.py` 生成本机的 `~/.smartarm/arm_info.yml`。确认设备和工作区安全后再运行驱动。规划器发现设备后会通过 ROS Action 发送初始化动作，驱动不再另设延时 MQTT 初始化。旧版重复广播节点仍可单独运行。
+- 默认根据 MQTT 连接判断在线状态。`manual_status:=true` 仅供调试。视频默认上限为 30 FPS，JPEG 质量为 80，发布端默认保留可靠传输。项目内实时视频订阅只保留最新帧，兼容两种可靠性设置。降低帧率和 JPEG 质量可减少负载，需在现场复核识别率和延迟。
+
+带宽受限且所有视频订阅者都支持尽力传输时，可使用以下参数。状态、控制和动作通道不受此选项影响。
+
+```bash
+bash MainPart/run_driver_arm_bringup.sh video_fps:=15 jpeg_quality:=75 video_reliable:=false
+```
+
+控制端和规划器共用 `~/.smartarm/arm_tasks.yml`，可以在 `config.yml` 中设置 `task_file_path`。文件按机械臂名称保存任务列表，兼容旧版 `tasks` 包装。每台设备最多启用四项任务。编辑和转移采用加锁与原子替换，发现其他进程已更改同一设备的任务时会提示刷新。
+
+## 常见问题
+
+**软件停止能否立即中断机械臂动作？**
+
+规划器收到停止指令后清空待执行任务。硬件可能继续执行已下发的预置动作，软件状态无法证明设备已停稳。出现危险时应使用设备的硬件急停。
+
+**设备恢复后任务会自动转回吗？**
+
+成功转移的任务会从原设备移到接收设备，恢复后仍留在接收设备。需要移回时可在控制端重新分配。自动分配只转移已启用且有可用容量的任务，原设备的停用任务保留。
+
+**传送带是如何运行的？**
+
+传送带的运行由上位机调度中心控制。其工作流程为：在所有机械臂完成任务后，调度中心发出启动信号驱动马达，传送带按预设的固定位移步进。通过该定量输送机制，机械臂 A 完成作业后的物料，将被准确传送到机械臂 B 的工作范围内。

@@ -1,6 +1,2 @@
-#!/bin/bash
-cd ~/project114514/MainPart
-
-rm -rf build install log
-
-colcon build --symlink-install
+#!/usr/bin/env bash
+exec bash "$(dirname -- "${BASH_SOURCE[0]}")/build.sh" "$@"
